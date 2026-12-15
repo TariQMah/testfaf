@@ -91,6 +91,130 @@ describe("RunnerDetector auto-detection", () => {
     expect(res.kind).toBe("bun");
     expect(res.testFiles).toEqual(["test/a.test.ts"]);
   });
+
+  test("detects Java Gradle and Maven", async () => {
+    const gradle = await detect({
+      "build.gradle.kts": "plugins { java }\n",
+      "src/test/java/com/acme/BillingTest.java": "class BillingTest {}",
+      "src/test/java/com/acme/AuthTest.java": "class AuthTest {}",
+    });
+    expect(gradle.kind).toBe("gradle");
+    expect(gradle.testFiles).toEqual([
+      "src/test/java/com/acme/AuthTest.java",
+      "src/test/java/com/acme/BillingTest.java",
+    ]);
+
+    const maven = await detect({
+      "pom.xml": "<project></project>",
+      "src/test/java/com/acme/OrderTest.java": "class OrderTest {}",
+    });
+    expect(maven.kind).toBe("maven");
+    expect(maven.testFiles).toEqual(["src/test/java/com/acme/OrderTest.java"]);
+  });
+
+  test("detects C/C++ CMake CTest and GoogleTest", async () => {
+    const cpp = await detect({
+      "CMakeLists.txt": "cmake_minimum_required(VERSION 3.20)\nenable_testing()\n",
+      "tests/parser_test.cpp": `#include <gtest/gtest.h>\nTEST(Parser, Works) { EXPECT_EQ(1, 1); }\n`,
+    });
+    expect(cpp.kind).toBe("ctest");
+    expect(cpp.suites.map((s) => s.kind)).toContain("ctest");
+    expect(cpp.suites.map((s) => s.kind)).toContain("gtest");
+    expect(cpp.testFiles).toEqual(["tests/parser_test.cpp"]);
+  });
+
+  test("detects Zig, .NET, RSpec, and PHPUnit", async () => {
+    const zig = await detect({ "build.zig": "pub fn build() void {}", "src/main.zig": "" });
+    expect(zig.kind).toBe("zig-test");
+
+    const dotnet = await detect({ "App.csproj": "<Project />", "Tests/BillingTests.cs": "" });
+    expect(dotnet.kind).toBe("dotnet-test");
+    expect(dotnet.testFiles).toEqual(["Tests/BillingTests.cs"]);
+
+    const rspec = await detect({ ".rspec": "--color\n", "spec/user_spec.rb": "" });
+    expect(rspec.kind).toBe("rspec");
+    expect(rspec.testFiles).toEqual(["spec/user_spec.rb"]);
+
+    const php = await detect({ "phpunit.xml": "<phpunit/>", "tests/CartTest.php": "" });
+    expect(php.kind).toBe("phpunit");
+    expect(php.testFiles).toEqual(["tests/CartTest.php"]);
+  });
+
+  test("polyglot monorepo detects all suites (vitest + playwright + pytest + cargo)", async () => {
+    const res = await detect({
+      "package.json": JSON.stringify({
+        scripts: { test: "vitest run" },
+        devDependencies: { vitest: "^3.0.0", "@playwright/test": "^1.50.0" },
+      }),
+      "playwright.config.ts": "export default {};",
+      "src/calc.test.ts": "export {};",
+      "e2e/checkout.spec.ts": "export {};",
+      "pyproject.toml": "[tool.pytest.ini_options]\n",
+      "backend/test_api.py": "def test_ok(): assert True\n",
+      "rust/Cargo.toml": "[package]\nname = \"core\"\n",
+      "rust/src/lib.rs": "",
+    });
+    expect(res.kind).toBe("vitest");
+    const kinds = res.suites.map((s) => s.kind);
+    expect(kinds).toContain("vitest");
+    expect(kinds).toContain("playwright");
+    expect(kinds).toContain("pytest");
+    expect(kinds.some((k) => k === "cargo-test" || k === "cargo-nextest")).toBe(true);
+  });
+
+  test("builds shard commands and parses outputs for Maven, CTest, GTest, RSpec, PHPUnit", async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const d = yield* RunnerDetector;
+
+        const mvnCmd = d.buildShardCommand({
+          rootDir: "/tmp",
+          runner: "maven",
+          files: ["src/test/java/AuthTest.java", "src/test/java/PayTest.java"],
+          shardIndex: 0,
+          shardCount: 2,
+        });
+        expect(mvnCmd.cmd).toContain("-Dtest=AuthTest,PayTest");
+        expect(
+          d.parseOutput("maven", "Tests run: 12, Failures: 1, Errors: 0, Skipped: 2", "", 1),
+        ).toEqual({ passed: 9, failed: 1, skipped: 2 });
+
+        const ctestCmd = d.buildShardCommand({
+          rootDir: "/tmp",
+          runner: "ctest",
+          files: ["tests/parser_test.cpp", "tests/lexer_test.cpp"],
+          shardIndex: 0,
+          shardCount: 2,
+        });
+        expect(ctestCmd.cmd).toContain("parser_test|lexer_test");
+        expect(
+          d.parseOutput("ctest", "100% tests passed, 0 tests failed out of 12", "", 0),
+        ).toEqual({ passed: 12, failed: 0, skipped: 0 });
+
+        const gtestCmd = d.buildShardCommand({
+          rootDir: "/tmp",
+          runner: "gtest",
+          files: ["tests/parser_test.cpp"],
+          shardIndex: 0,
+          shardCount: 1,
+        });
+        expect(gtestCmd.cmd).toContain("--gtest_filter=*parser_test*");
+        expect(
+          d.parseOutput("gtest", "[  PASSED  ] 8 tests.\n[  FAILED  ] 1 test", "", 1),
+        ).toEqual({ passed: 8, failed: 1, skipped: 0 });
+
+        expect(
+          d.parseOutput("rspec", "14 examples, 2 failures, 1 pending", "", 1),
+        ).toEqual({ passed: 11, failed: 2, skipped: 1 });
+
+        expect(d.parseOutput("phpunit", "OK (18 tests, 42 assertions)", "", 0)).toEqual({
+          passed: 18,
+          failed: 0,
+          skipped: 0,
+        });
+      }).pipe(Effect.provide(RunnerDetectorLive)),
+    );
+  });
 });
 
 describe("testfaf HTTP + MCP end-to-end", () => {

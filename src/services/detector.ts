@@ -3,7 +3,7 @@ import * as Path from "node:path";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import type { DetectedRunner, RunnerKind } from "../schema.ts";
+import type { DetectedRunner, DetectedSuite, RunnerKind } from "../schema.ts";
 
 export interface ShardCommand {
   readonly cmd: ReadonlyArray<string>;
@@ -50,11 +50,16 @@ const IGNORED_DIRS = new Set([
   ".turbo",
   "dist",
   "build",
+  "out",
   "coverage",
   ".venv",
   "venv",
   "__pycache__",
   "target",
+  ".gradle",
+  "bin",
+  "obj",
+  "vendor",
   ".testfaf",
   "examples",
   "evals",
@@ -112,8 +117,9 @@ const isJsTestFile = (rel: string): boolean =>
   );
 
 const isPlaywrightTestFile = (rel: string): boolean =>
-  /(?:^|\/)(?:e2e|playwright|tests-e2e)\/.*\.(?:spec|test)\.(?:ts|js)$/.test(rel) ||
-  /\.e2e\.(?:spec|test)\.(?:ts|js)$/.test(rel);
+  /(?:^|\/)(?:e2e|playwright|tests-e2e|__checks__)\/.*\.(?:spec|test)\.(?:ts|js)$/.test(
+    rel,
+  ) || /\.e2e\.(?:spec|test)\.(?:ts|js)$/.test(rel);
 
 const isPythonTestFile = (rel: string): boolean =>
   /(?:^|\/)(?:test_.*\.py|.*_test\.py)$/.test(rel);
@@ -122,6 +128,24 @@ const isGoTestFile = (rel: string): boolean => /_test\.go$/.test(rel);
 
 const isRustTestFile = (rel: string): boolean =>
   /(?:^|\/)tests\/.*\.rs$/.test(rel) || rel.endsWith(".rs");
+
+const isJvmTestFile = (rel: string): boolean =>
+  /(?:^|\/)src\/test\/.*\.(?:java|kt|scala|groovy)$/.test(rel) ||
+  /(?:^|\/)(?:.*Tests?|Test.*|.*Spec)\.(?:java|kt)$/.test(rel);
+
+const isCppTestFile = (rel: string): boolean =>
+  /(?:^|\/)(?:test_.*|.*_test|.*_tests|.*Test|.*Tests)\.(?:c|cc|cpp|cxx)$/.test(
+    rel,
+  ) || /(?:^|\/)tests?\/.*\.(?:c|cc|cpp|cxx)$/.test(rel);
+
+const isZigTestFile = (rel: string): boolean => rel.endsWith(".zig");
+
+const isDotnetTestFile = (rel: string): boolean =>
+  /(?:Tests?|Spec)\.cs$/.test(rel);
+
+const isRspecTestFile = (rel: string): boolean => /_spec\.rb$/.test(rel);
+
+const isPhpUnitTestFile = (rel: string): boolean => /Test\.php$/.test(rel);
 
 const discoverTestsForRunner = (
   allFiles: ReadonlyArray<string>,
@@ -136,11 +160,12 @@ const discoverTestsForRunner = (
     case "vitest":
     case "jest":
     case "node-test":
-      return allFiles.filter(isJsTestFile);
+      return allFiles.filter(
+        (f) => isJsTestFile(f) && !isPlaywrightTestFile(f),
+      );
     case "pytest":
       return allFiles.filter(isPythonTestFile);
     case "go-test": {
-      // Go shards cleanly by package directory containing *_test.go
       const pkgDirs = new Set<string>();
       for (const f of allFiles) {
         if (isGoTestFile(f)) {
@@ -153,6 +178,20 @@ const discoverTestsForRunner = (
     case "cargo-nextest":
     case "cargo-test":
       return allFiles.filter(isRustTestFile);
+    case "gradle":
+    case "maven":
+      return allFiles.filter(isJvmTestFile);
+    case "ctest":
+    case "gtest":
+      return allFiles.filter(isCppTestFile);
+    case "zig-test":
+      return allFiles.filter(isZigTestFile);
+    case "dotnet-test":
+      return allFiles.filter(isDotnetTestFile);
+    case "rspec":
+      return allFiles.filter(isRspecTestFile);
+    case "phpunit":
+      return allFiles.filter(isPhpUnitTestFile);
   }
 };
 
@@ -160,6 +199,9 @@ const localBin = (rootDir: string, bin: string): string => {
   const candidate = Path.join(rootDir, "node_modules", ".bin", bin);
   return Fs.existsSync(candidate) ? candidate : bin;
 };
+
+const supportsShardingFor = (kind: RunnerKind): boolean =>
+  kind !== "cargo-test" && kind !== "zig-test";
 
 const previewCommand = (kind: RunnerKind): string => {
   switch (kind) {
@@ -176,34 +218,63 @@ const previewCommand = (kind: RunnerKind): string => {
     case "pytest":
       return "pytest -q <shard-files>";
     case "cargo-nextest":
-      return "cargo nextest run";
+      return "cargo nextest run --partition count:<i>/<n>";
     case "cargo-test":
       return "cargo test";
     case "go-test":
       return "go test <shard-pkgs>";
+    case "gradle":
+      return "./gradlew test --tests <shard-classes>";
+    case "maven":
+      return "./mvnw test -Dtest=<shard-classes>";
+    case "ctest":
+      return "ctest --output-on-failure -R <shard-regex>";
+    case "gtest":
+      return "<gtest-bin> --gtest_filter=<shard-filter>";
+    case "zig-test":
+      return "zig build test";
+    case "dotnet-test":
+      return "dotnet test --filter <shard-classes>";
+    case "rspec":
+      return "bundle exec rspec <shard-files>";
+    case "phpunit":
+      return "phpunit <shard-files>";
   }
 };
 
-const detectRunnerSync = (
-  rootDir: string,
-  override?: RunnerKind,
-): DetectedRunner => {
+const makeSuite = (
+  kind: RunnerKind,
+  confidence: number,
+  reason: string,
+  allFiles: ReadonlyArray<string>,
+  explicitTests?: Array<string>,
+): DetectedSuite => ({
+  kind,
+  confidence,
+  reason,
+  commandPreview: previewCommand(kind),
+  supportsSharding: supportsShardingFor(kind),
+  testFiles: explicitTests ?? discoverTestsForRunner(allFiles, kind),
+});
+
+/**
+ * Polyglot suite detector: scans the workspace once and returns ALL detected
+ * test suites ordered from highest confidence / primary suite to secondary suites.
+ */
+const detectAllSuitesSync = (rootDir: string): Array<DetectedSuite> => {
   const allFiles = walkFiles(rootDir);
   const fileSet = new Set(allFiles);
   const pkg = readPackageJson(rootDir);
-
-  if (override) {
-    return {
-      kind: override,
-      confidence: 1,
-      reason: "Explicit runner override",
-      commandPreview: previewCommand(override),
-      supportsSharding: override !== "cargo-test",
-      testFiles: discoverTestsForRunner(allFiles, override),
-    };
-  }
-
   const testScript = pkg?.scripts?.test ?? "";
+
+  const suites: Array<DetectedSuite> = [];
+  const seen = new Set<RunnerKind>();
+  const push = (suite: DetectedSuite) => {
+    if (seen.has(suite.kind)) return;
+    seen.add(suite.kind);
+    suites.push(suite);
+  };
+
   const hasRootVitestConfig = allFiles.some((f) =>
     /^vitest\.config\.(ts|js|mts|mjs|cts|cjs)$/.test(f),
   );
@@ -214,170 +285,310 @@ const detectRunnerSync = (
     /^playwright\.config\.(ts|js|mjs|cjs)$/.test(f),
   );
 
-  // 0. Strongest signal: explicit root `scripts.test`
+  // 1. Explicit JS/TS root `scripts.test`
   if (testScript.includes("vitest")) {
-    return {
-      kind: "vitest",
-      confidence: 0.99,
-      reason: "Root package.json scripts.test runs vitest",
-      commandPreview: previewCommand("vitest"),
-      supportsSharding: true,
-      testFiles: discoverTestsForRunner(allFiles, "vitest"),
-    };
-  }
-  if (testScript.includes("jest")) {
-    return {
-      kind: "jest",
-      confidence: 0.99,
-      reason: "Root package.json scripts.test runs jest",
-      commandPreview: previewCommand("jest"),
-      supportsSharding: true,
-      testFiles: discoverTestsForRunner(allFiles, "jest"),
-    };
-  }
-  if (testScript.includes("bun test")) {
-    return {
-      kind: "bun",
-      confidence: 0.99,
-      reason: "Root package.json scripts.test runs bun test",
-      commandPreview: previewCommand("bun"),
-      supportsSharding: true,
-      testFiles: discoverTestsForRunner(allFiles, "bun"),
-    };
+    push(makeSuite("vitest", 0.99, "Root package.json scripts.test runs vitest", allFiles));
+  } else if (testScript.includes("jest")) {
+    push(makeSuite("jest", 0.99, "Root package.json scripts.test runs jest", allFiles));
+  } else if (testScript.includes("bun test")) {
+    push(makeSuite("bun", 0.99, "Root package.json scripts.test runs bun test", allFiles));
+  } else if (testScript.includes("node --test")) {
+    push(makeSuite("node-test", 0.95, "Root package.json scripts.test runs node --test", allFiles));
   }
 
-  // 1. Playwright (explicit root config + @playwright/test without unit runner)
-  if (hasRootPlaywrightConfig && hasDep(pkg, "@playwright/test")) {
-    const pwFiles = discoverTestsForRunner(allFiles, "playwright");
-    if (pwFiles.length > 0 && !hasRootVitestConfig && !hasRootJestConfig && !hasDep(pkg, "vitest")) {
-      return {
-        kind: "playwright",
-        confidence: 0.96,
-        reason: "Found root playwright.config.* and @playwright/test",
-        commandPreview: previewCommand("playwright"),
-        supportsSharding: true,
-        testFiles: pwFiles,
-      };
+  // 2. Vitest (config or dep)
+  if (!seen.has("vitest") && (hasRootVitestConfig || hasDep(pkg, "vitest"))) {
+    push(
+      makeSuite(
+        "vitest",
+        hasRootVitestConfig ? 0.97 : 0.91,
+        hasRootVitestConfig ? "Found root vitest.config.*" : "Found vitest in package.json",
+        allFiles,
+      ),
+    );
+  }
+
+  // 3. Jest (config or dep)
+  if (!seen.has("jest") && (hasRootJestConfig || hasDep(pkg, "jest"))) {
+    push(
+      makeSuite(
+        "jest",
+        hasRootJestConfig ? 0.96 : 0.9,
+        hasRootJestConfig ? "Found root jest.config.*" : "Found jest in package.json",
+        allFiles,
+      ),
+    );
+  }
+
+  // 4. Bun (bun.lock / bunfig.toml / bun:test import)
+  if (!seen.has("bun")) {
+    const hasRootBun =
+      fileSet.has("bun.lock") ||
+      fileSet.has("bun.lockb") ||
+      fileSet.has("bunfig.toml");
+    const hasBunImport =
+      !hasRootBun &&
+      allFiles.some((f) => {
+        if (!isJsTestFile(f)) return false;
+        try {
+          return Fs.readFileSync(Path.join(rootDir, f), "utf-8").includes("bun:test");
+        } catch {
+          return false;
+        }
+      });
+    if (hasRootBun || hasBunImport) {
+      push(
+        makeSuite(
+          "bun",
+          hasRootBun ? 0.96 : 0.84,
+          hasRootBun ? "Found bun.lock / bunfig.toml" : "Found bun:test imports",
+          allFiles,
+        ),
+      );
     }
   }
 
-  // 2. Vitest
-  if (hasRootVitestConfig || hasDep(pkg, "vitest")) {
-    return {
-      kind: "vitest",
-      confidence: 0.97,
-      reason: hasRootVitestConfig
-        ? "Found root vitest.config.*"
-        : "Found vitest in package.json",
-      commandPreview: previewCommand("vitest"),
-      supportsSharding: true,
-      testFiles: discoverTestsForRunner(allFiles, "vitest"),
-    };
+  // 5. Playwright E2E (even alongside unit runner in polyglot monorepos!)
+  const pwFiles = allFiles.filter(isPlaywrightTestFile);
+  if (
+    hasRootPlaywrightConfig ||
+    hasDep(pkg, "@playwright/test") ||
+    pwFiles.length > 0
+  ) {
+    push(
+      makeSuite(
+        "playwright",
+        hasRootPlaywrightConfig ? 0.94 : 0.88,
+        hasRootPlaywrightConfig
+          ? "Found root playwright.config.*"
+          : "Found Playwright E2E specs / @playwright/test",
+        allFiles,
+        pwFiles.length > 0 ? pwFiles : undefined,
+      ),
+    );
   }
 
-  // 3. Bun test (bun.lock / bunfig.toml / imports bun:test)
-  const hasBunSignal =
-    fileSet.has("bun.lock") ||
-    fileSet.has("bun.lockb") ||
-    fileSet.has("bunfig.toml") ||
-    allFiles.some((f) => {
-      if (!isJsTestFile(f)) return false;
+  // 6. Python / pytest
+  const pyTests = allFiles.filter(isPythonTestFile);
+  if (
+    fileSet.has("pyproject.toml") ||
+    fileSet.has("pytest.ini") ||
+    fileSet.has("conftest.py") ||
+    pyTests.length > 0
+  ) {
+    const hasPyRoot =
+      fileSet.has("pyproject.toml") ||
+      fileSet.has("pytest.ini") ||
+      fileSet.has("conftest.py");
+    push(
+      makeSuite(
+        "pytest",
+        hasPyRoot && pyTests.length > 0 ? 0.96 : 0.9,
+        "Found Python test layout (pyproject.toml / pytest.ini / test_*.py)",
+        allFiles,
+        pyTests,
+      ),
+    );
+  }
+
+  // 7. Rust / Cargo
+  const hasRootCargo = fileSet.has("Cargo.toml");
+  const hasSubCargo = !hasRootCargo && allFiles.some((f) => f.endsWith("/Cargo.toml"));
+  if (hasRootCargo || hasSubCargo) {
+    const hasNextest = Boolean(Bun.which("cargo-nextest"));
+    const kind: RunnerKind = hasNextest ? "cargo-nextest" : "cargo-test";
+    push(
+      makeSuite(
+        kind,
+        hasRootCargo ? 0.95 : 0.85,
+        hasNextest
+          ? "Found Cargo.toml and cargo-nextest binary"
+          : "Found Cargo.toml",
+        allFiles,
+      ),
+    );
+  }
+
+  // 8. Go
+  const goPkgs = discoverTestsForRunner(allFiles, "go-test");
+  if (fileSet.has("go.mod") || goPkgs.length > 0) {
+    push(
+      makeSuite(
+        "go-test",
+        fileSet.has("go.mod") ? 0.95 : 0.86,
+        "Found go.mod / *_test.go files",
+        allFiles,
+        goPkgs,
+      ),
+    );
+  }
+
+  // 9. Java / Kotlin — Gradle
+  const hasGradle =
+    fileSet.has("build.gradle") ||
+    fileSet.has("build.gradle.kts") ||
+    fileSet.has("settings.gradle") ||
+    fileSet.has("settings.gradle.kts") ||
+    fileSet.has("gradlew");
+  if (hasGradle) {
+    push(
+      makeSuite(
+        "gradle",
+        0.95,
+        "Found Gradle build files (build.gradle / gradlew)",
+        allFiles,
+      ),
+    );
+  }
+
+  // 10. Java / Kotlin — Maven
+  if (fileSet.has("pom.xml") || fileSet.has("mvnw")) {
+    push(
+      makeSuite(
+        "maven",
+        0.95,
+        "Found Maven build file (pom.xml / mvnw)",
+        allFiles,
+      ),
+    );
+  }
+
+  // 11. C / C++ — CMake CTest or GoogleTest
+  const cppTests = allFiles.filter(isCppTestFile);
+  const hasCmake =
+    fileSet.has("CMakeLists.txt") ||
+    allFiles.some((f) => f.endsWith("/CMakeLists.txt"));
+  const hasGtestSignal =
+    cppTests.some((f) => {
       try {
-        return Fs.readFileSync(Path.join(rootDir, f), "utf-8").includes("bun:test");
+        const txt = Fs.readFileSync(Path.join(rootDir, f), "utf-8");
+        return txt.includes("gtest/gtest.h") || /\bTEST(?:_F)?\s*\(/.test(txt);
       } catch {
         return false;
       }
     });
-  if (hasBunSignal) {
+  if (hasCmake) {
+    push(
+      makeSuite(
+        "ctest",
+        fileSet.has("CMakeLists.txt") ? 0.94 : 0.84,
+        "Found CMakeLists.txt (CTest)",
+        allFiles,
+        cppTests,
+      ),
+    );
+  }
+  if (hasGtestSignal) {
+    push(
+      makeSuite(
+        "gtest",
+        hasCmake ? 0.89 : 0.93,
+        "Found GoogleTest headers/macros (gtest/gtest.h)",
+        allFiles,
+        cppTests,
+      ),
+    );
+  }
+
+  // 12. Zig
+  if (fileSet.has("build.zig") || fileSet.has("build.zig.zon")) {
+    push(makeSuite("zig-test", 0.95, "Found build.zig", allFiles));
+  }
+
+  // 13. C# / .NET
+  const hasDotnet = allFiles.some((f) => /\.(?:csproj|sln)$/.test(f));
+  if (hasDotnet) {
+    push(makeSuite("dotnet-test", 0.94, "Found .csproj / .sln", allFiles));
+  }
+
+  // 14. Ruby / RSpec
+  const rspecFiles = allFiles.filter(isRspecTestFile);
+  if (fileSet.has(".rspec") || rspecFiles.length > 0) {
+    push(
+      makeSuite(
+        "rspec",
+        0.93,
+        "Found RSpec layout (.rspec / *_spec.rb)",
+        allFiles,
+        rspecFiles,
+      ),
+    );
+  }
+
+  // 15. PHP / PHPUnit
+  const phpTests = allFiles.filter(isPhpUnitTestFile);
+  if (
+    fileSet.has("phpunit.xml") ||
+    fileSet.has("phpunit.xml.dist") ||
+    phpTests.length > 0
+  ) {
+    push(
+      makeSuite(
+        "phpunit",
+        0.93,
+        "Found PHPUnit config / *Test.php",
+        allFiles,
+        phpTests,
+      ),
+    );
+  }
+
+  // Sort by highest confidence first, breaking ties by more discovered test files
+  suites.sort((a, b) => {
+    if (b.confidence !== a.confidence) return b.confidence - a.confidence;
+    return b.testFiles.length - a.testFiles.length;
+  });
+
+  if (suites.length === 0) {
+    suites.push(
+      makeSuite(
+        "bun",
+        0.7,
+        "Defaulting to bun test (zero-config JS/TS runner)",
+        allFiles,
+      ),
+    );
+  }
+
+  return suites;
+};
+
+const detectRunnerSync = (
+  rootDir: string,
+  override?: RunnerKind,
+): DetectedRunner => {
+  const suites = detectAllSuitesSync(rootDir);
+
+  if (override) {
+    const matched = suites.find((s) => s.kind === override);
+    if (matched) {
+      return {
+        ...matched,
+        confidence: 1,
+        reason: `Explicit runner override (${matched.reason})`,
+        suites,
+      };
+    }
+    const allFiles = walkFiles(rootDir);
+    const custom = makeSuite(override, 1, "Explicit runner override", allFiles);
     return {
-      kind: "bun",
-      confidence: 0.96,
-      reason: "Found bun:test / bun.lock / bunfig.toml",
-      commandPreview: previewCommand("bun"),
-      supportsSharding: true,
-      testFiles: discoverTestsForRunner(allFiles, "bun"),
+      ...custom,
+      suites: [custom, ...suites],
     };
   }
 
-  // 4. Jest
-  if (hasRootJestConfig || hasDep(pkg, "jest")) {
-    return {
-      kind: "jest",
-      confidence: 0.94,
-      reason: hasRootJestConfig ? "Found root jest.config.*" : "Found jest in package.json",
-      commandPreview: previewCommand("jest"),
-      supportsSharding: true,
-      testFiles: discoverTestsForRunner(allFiles, "jest"),
-    };
-  }
-
-  // 5. Python / pytest
-  const hasPyProject =
-    fileSet.has("pyproject.toml") ||
-    fileSet.has("pytest.ini") ||
-    fileSet.has("conftest.py") ||
-    allFiles.some(isPythonTestFile);
-  if (hasPyProject) {
-    return {
-      kind: "pytest",
-      confidence: 0.93,
-      reason: "Found Python test layout (pyproject.toml / test_*.py)",
-      commandPreview: previewCommand("pytest"),
-      supportsSharding: true,
-      testFiles: discoverTestsForRunner(allFiles, "pytest"),
-    };
-  }
-
-  // 6. Rust / Cargo
-  if (fileSet.has("Cargo.toml")) {
-    const hasNextest = Boolean(Bun.which("cargo-nextest"));
-    const kind: RunnerKind = hasNextest ? "cargo-nextest" : "cargo-test";
-    return {
-      kind,
-      confidence: 0.95,
-      reason: hasNextest
-        ? "Found Cargo.toml and cargo-nextest binary"
-        : "Found Cargo.toml",
-      commandPreview: previewCommand(kind),
-      supportsSharding: hasNextest,
-      testFiles: discoverTestsForRunner(allFiles, kind),
-    };
-  }
-
-  // 7. Go
-  if (fileSet.has("go.mod") || allFiles.some(isGoTestFile)) {
-    return {
-      kind: "go-test",
-      confidence: 0.95,
-      reason: "Found go.mod / *_test.go files",
-      commandPreview: previewCommand("go-test"),
-      supportsSharding: true,
-      testFiles: discoverTestsForRunner(allFiles, "go-test"),
-    };
-  }
-
-  // 8. Node built-in test runner if explicit
-  if (testScript.includes("node --test")) {
-    return {
-      kind: "node-test",
-      confidence: 0.9,
-      reason: "Found node --test in package.json scripts",
-      commandPreview: previewCommand("node-test"),
-      supportsSharding: true,
-      testFiles: discoverTestsForRunner(allFiles, "node-test"),
-    };
-  }
-
-  // Fallback: Bun test handles JS/TS tests out of the box with zero install
+  const primary = suites[0]!;
   return {
-    kind: "bun",
-    confidence: 0.7,
-    reason: "Defaulting to bun test (zero-config JS/TS runner)",
-    commandPreview: previewCommand("bun"),
-    supportsSharding: true,
-    testFiles: discoverTestsForRunner(allFiles, "bun"),
+    ...primary,
+    suites,
   };
 };
+
+const jvmClassName = (rel: string): string =>
+  Path.posix.basename(rel).replace(/\.(?:java|kt|scala|groovy)$/, "");
+
+const cppStemName = (rel: string): string =>
+  Path.posix.basename(rel).replace(/\.(?:c|cc|cpp|cxx)$/, "");
 
 const buildShardCommandImpl: RunnerDetectorService["buildShardCommand"] = ({
   rootDir,
@@ -445,6 +656,87 @@ const buildShardCommandImpl: RunnerDetectorService["buildShardCommand"] = ({
       if (filter) cmd.push("-run", filter);
       return { cmd, env };
     }
+    case "gradle": {
+      const bin = Fs.existsSync(Path.join(rootDir, "gradlew"))
+        ? "./gradlew"
+        : "gradle";
+      const cmd = [bin, "test", "--no-daemon"];
+      if (filter) {
+        cmd.push("--tests", filter);
+      } else {
+        for (const f of files) {
+          cmd.push("--tests", `*${jvmClassName(f)}`);
+        }
+      }
+      return { cmd, env };
+    }
+    case "maven": {
+      const bin = Fs.existsSync(Path.join(rootDir, "mvnw")) ? "./mvnw" : "mvn";
+      const cmd = [bin, "test", "-B"];
+      if (filter) {
+        cmd.push(`-Dtest=${filter}`);
+      } else if (files.length > 0) {
+        cmd.push(`-Dtest=${files.map(jvmClassName).join(",")}`);
+      }
+      return { cmd, env };
+    }
+    case "ctest": {
+      const buildDir = Fs.existsSync(Path.join(rootDir, "build"))
+        ? "build"
+        : ".";
+      const cmd = ["ctest", "--test-dir", buildDir, "--output-on-failure"];
+      if (filter) {
+        cmd.push("-R", filter);
+      } else if (files.length > 0) {
+        const regex = files.map(cppStemName).join("|");
+        cmd.push("-R", regex);
+      }
+      return { cmd, env };
+    }
+    case "gtest": {
+      const candidateBin = ["build/tests", "build/unit_tests", "tests"].find(
+        (b) => Fs.existsSync(Path.join(rootDir, b)),
+      );
+      const bin = candidateBin ? `./${candidateBin}` : "./build/tests";
+      const cmd = [bin];
+      if (filter) {
+        cmd.push(`--gtest_filter=${filter}`);
+      } else if (files.length > 0) {
+        const pat = files.map((f) => `*${cppStemName(f)}*`).join(":");
+        cmd.push(`--gtest_filter=${pat}`);
+      }
+      return { cmd, env };
+    }
+    case "zig-test": {
+      const cmd = Fs.existsSync(Path.join(rootDir, "build.zig"))
+        ? ["zig", "build", "test"]
+        : ["zig", "test", ...(files[0] ? [files[0]] : [])];
+      return { cmd, env };
+    }
+    case "dotnet-test": {
+      const cmd = ["dotnet", "test", "--nologo"];
+      if (filter) {
+        cmd.push("--filter", filter);
+      } else if (files.length > 0) {
+        const expr = files
+          .map((f) => `FullyQualifiedName~${Path.posix.basename(f, ".cs")}`)
+          .join("|");
+        cmd.push("--filter", expr);
+      }
+      return { cmd, env };
+    }
+    case "rspec": {
+      const cmd = ["bundle", "exec", "rspec", ...files];
+      if (filter) cmd.push("-e", filter);
+      return { cmd, env };
+    }
+    case "phpunit": {
+      const vendorBin = Path.join(rootDir, "vendor", "bin", "phpunit");
+      const bin = Fs.existsSync(vendorBin) ? vendorBin : "phpunit";
+      const cmd = [bin, ...files];
+      if (filter) cmd.push("--filter", filter);
+      return { cmd, env };
+    }
   }
 };
 
@@ -460,50 +752,109 @@ const parseOutputImpl: RunnerDetectorService["parseOutput"] = (
     const passMatch = combined.match(/(\d+)\s+pass\b/);
     const failMatch = combined.match(/(\d+)\s+fail\b/);
     const skipMatch = combined.match(/(\d+)\s+skip\b/);
-    const passed = passMatch ? Number(passMatch[1]) : 0;
-    const failed = failMatch ? Number(failMatch[1]) : exitCode === 0 ? 0 : 1;
-    const skipped = skipMatch ? Number(skipMatch[1]) : 0;
-    return { passed, failed, skipped };
+    return {
+      passed: passMatch ? Number(passMatch[1]) : 0,
+      failed: failMatch ? Number(failMatch[1]) : exitCode === 0 ? 0 : 1,
+      skipped: skipMatch ? Number(skipMatch[1]) : 0,
+    };
   }
 
   if (runner === "vitest" || runner === "jest") {
-    const testsLine =
-      combined.match(/Tests?\s+([^\n]+)/i)?.[1] ?? combined;
+    const testsLine = combined.match(/Tests?\s+([^\n]+)/i)?.[1] ?? combined;
     const passed = Number(testsLine.match(/(\d+)\s+passed/i)?.[1] ?? 0);
     const failed = Number(testsLine.match(/(\d+)\s+failed/i)?.[1] ?? 0);
     const skipped = Number(
       testsLine.match(/(\d+)\s+(?:skipped|pending|todo)/i)?.[1] ?? 0,
     );
-    return {
-      passed,
-      failed: failed || (exitCode === 0 ? 0 : 1),
-      skipped,
-    };
+    return { passed, failed: failed || (exitCode === 0 ? 0 : 1), skipped };
   }
 
   if (runner === "pytest") {
     const passed = Number(combined.match(/(\d+)\s+passed/i)?.[1] ?? 0);
     const failed = Number(combined.match(/(\d+)\s+(?:failed|error)/i)?.[1] ?? 0);
     const skipped = Number(combined.match(/(\d+)\s+skipped/i)?.[1] ?? 0);
-    return {
-      passed,
-      failed: failed || (exitCode === 0 ? 0 : 1),
-      skipped,
-    };
+    return { passed, failed: failed || (exitCode === 0 ? 0 : 1), skipped };
   }
 
   if (runner === "go-test") {
     const passed = (combined.match(/--- PASS:/g) ?? []).length;
     const failed = (combined.match(/--- FAIL:/g) ?? []).length;
     const skipped = (combined.match(/--- SKIP:/g) ?? []).length;
-    return {
-      passed,
-      failed: failed || (exitCode === 0 ? 0 : 1),
-      skipped,
-    };
+    return { passed, failed: failed || (exitCode === 0 ? 0 : 1), skipped };
   }
 
-  // Generic parser for playwright, node-test, cargo
+  if (runner === "maven") {
+    // e.g. "Tests run: 12, Failures: 1, Errors: 0, Skipped: 2"
+    const m = combined.match(
+      /Tests run:\s*(\d+),\s*Failures:\s*(\d+),\s*Errors:\s*(\d+),\s*Skipped:\s*(\d+)/,
+    );
+    if (m) {
+      const total = Number(m[1]);
+      const failed = Number(m[2]) + Number(m[3]);
+      const skipped = Number(m[4]);
+      return { passed: Math.max(0, total - failed - skipped), failed, skipped };
+    }
+  }
+
+  if (runner === "gradle") {
+    const passed = (combined.match(/\bPASSED\b/g) ?? []).length;
+    const failed = (combined.match(/\bFAILED\b/g) ?? []).length;
+    const skipped = (combined.match(/\bSKIPPED\b/g) ?? []).length;
+    if (passed || failed || skipped) {
+      return { passed, failed: failed || (exitCode === 0 ? 0 : 1), skipped };
+    }
+  }
+
+  if (runner === "ctest") {
+    // e.g. "100% tests passed, 0 tests failed out of 12"
+    const m = combined.match(/(\d+)\s+tests?\s+failed\s+out\s+of\s+(\d+)/i);
+    if (m) {
+      const failed = Number(m[1]);
+      const total = Number(m[2]);
+      return { passed: Math.max(0, total - failed), failed, skipped: 0 };
+    }
+  }
+
+  if (runner === "gtest") {
+    // e.g. "[  PASSED  ] 8 tests." / "[  FAILED  ] 1 test"
+    const passed = Number(combined.match(/\[\s*PASSED\s*\]\s*(\d+)\s+tests?/i)?.[1] ?? 0);
+    const failed = Number(combined.match(/\[\s*FAILED\s*\]\s*(\d+)\s+tests?/i)?.[1] ?? 0);
+    const skipped = Number(combined.match(/\[\s*SKIPPED\s*\]\s*(\d+)\s+tests?/i)?.[1] ?? 0);
+    if (passed || failed || skipped) {
+      return { passed, failed: failed || (exitCode === 0 ? 0 : 1), skipped };
+    }
+  }
+
+  if (runner === "dotnet-test") {
+    const passed = Number(combined.match(/Passed:\s*(\d+)/i)?.[1] ?? 0);
+    const failed = Number(combined.match(/Failed:\s*(\d+)/i)?.[1] ?? 0);
+    const skipped = Number(combined.match(/Skipped:\s*(\d+)/i)?.[1] ?? 0);
+    if (passed || failed || skipped) {
+      return { passed, failed: failed || (exitCode === 0 ? 0 : 1), skipped };
+    }
+  }
+
+  if (runner === "rspec") {
+    const m = combined.match(/(\d+)\s+examples?,\s*(\d+)\s+failures?(?:,\s*(\d+)\s+pending)?/i);
+    if (m) {
+      const total = Number(m[1]);
+      const failed = Number(m[2]);
+      const skipped = Number(m[3] ?? 0);
+      return { passed: Math.max(0, total - failed - skipped), failed, skipped };
+    }
+  }
+
+  if (runner === "phpunit") {
+    const ok = combined.match(/OK\s*\((\d+)\s+tests?/i);
+    if (ok) return { passed: Number(ok[1]), failed: 0, skipped: 0 };
+    const fail = combined.match(/Tests:\s*(\d+).*?Failures:\s*(\d+)/i);
+    if (fail) {
+      const total = Number(fail[1]);
+      const failed = Number(fail[2]);
+      return { passed: Math.max(0, total - failed), failed, skipped: 0 };
+    }
+  }
+
   const passed = Number(
     combined.match(/(\d+)\s+(?:passed|ok)\b/i)?.[1] ?? (exitCode === 0 ? 1 : 0),
   );

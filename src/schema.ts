@@ -10,6 +10,14 @@ export const RunnerKind = Schema.Literals([
   "cargo-nextest",
   "cargo-test",
   "go-test",
+  "gradle",
+  "maven",
+  "ctest",
+  "gtest",
+  "zig-test",
+  "dotnet-test",
+  "rspec",
+  "phpunit",
 ]);
 export type RunnerKind = typeof RunnerKind.Type;
 
@@ -23,6 +31,16 @@ export type IsolationMode = typeof IsolationMode.Type;
 export const RunMode = Schema.Literals(["all", "affected", "files"]);
 export type RunMode = typeof RunMode.Type;
 
+export const DetectedSuite = Schema.Struct({
+  kind: RunnerKind,
+  confidence: Schema.Number,
+  reason: Schema.String,
+  commandPreview: Schema.String,
+  supportsSharding: Schema.Boolean,
+  testFiles: Schema.Array(Schema.String),
+});
+export type DetectedSuite = typeof DetectedSuite.Type;
+
 export const DetectedRunner = Schema.Struct({
   kind: RunnerKind,
   confidence: Schema.Number,
@@ -30,6 +48,8 @@ export const DetectedRunner = Schema.Struct({
   commandPreview: Schema.String,
   supportsSharding: Schema.Boolean,
   testFiles: Schema.Array(Schema.String),
+  /** All test suites discovered across polyglot monorepos (primary suite first). */
+  suites: Schema.Array(DetectedSuite),
 });
 export type DetectedRunner = typeof DetectedRunner.Type;
 
