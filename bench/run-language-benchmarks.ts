@@ -275,8 +275,8 @@ fn test_case_${i}() {
 `,
         );
       }
-      // Pre-compile once (simulating a warm Rust snapshot) so we measure test execution
-      runSync(["cargo", "nextest", "run", "--no-run"], dir);
+      // Pre-compile & archive once (eliminates Cargo target/ lock across parallel shards!)
+      runSync(["cargo", "nextest", "archive", "--archive-file", "target/nextest.tar.zst"], dir);
     },
   },
   {
@@ -418,6 +418,7 @@ test("browser flow ${i}", async ({ page }) => {
         );
       }
       runSync(["bun", "install", "--no-progress"], dir);
+      runSync([Path.join(dir, "node_modules", ".bin", "playwright"), "install", "chromium"], dir);
     },
   },
   {

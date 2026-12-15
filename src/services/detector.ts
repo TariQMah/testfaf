@@ -355,10 +355,12 @@ const detectAllSuitesSync = (rootDir: string): Array<DetectedSuite> => {
     hasDep(pkg, "@playwright/test") ||
     pwFiles.length > 0
   ) {
+    const hasUnitRunner =
+      seen.has("vitest") || seen.has("jest") || seen.has("node-test") || testScript.includes("bun test");
     push(
       makeSuite(
         "playwright",
-        hasRootPlaywrightConfig ? 0.94 : 0.88,
+        hasRootPlaywrightConfig ? (hasUnitRunner ? 0.94 : 0.98) : 0.88,
         hasRootPlaywrightConfig
           ? "Found root playwright.config.*"
           : "Found Playwright E2E specs / @playwright/test",
@@ -611,7 +613,7 @@ const buildShardCommandImpl: RunnerDetectorService["buildShardCommand"] = ({
       return { cmd, env };
     }
     case "vitest": {
-      const cmd = [localBin(rootDir, "vitest"), "run", ...files];
+      const cmd = [localBin(rootDir, "vitest"), "run", "--maxWorkers=1", ...files];
       if (filter) cmd.push("-t", filter);
       return { cmd, env };
     }
@@ -636,10 +638,14 @@ const buildShardCommandImpl: RunnerDetectorService["buildShardCommand"] = ({
       return { cmd, env };
     }
     case "cargo-nextest": {
+      const archivePath = Path.join(rootDir, "target", "nextest.tar.zst");
+      const hasArchive = Fs.existsSync(archivePath);
       const cmd = [
         "cargo",
         "nextest",
         "run",
+        ...(hasArchive ? ["--archive-file", archivePath] : []),
+        "--no-tests=pass",
         "--partition",
         `count:${shardIndex + 1}/${shardCount}`,
       ];
