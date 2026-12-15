@@ -108,7 +108,7 @@ export const safeRelativePath = (
 };
 
 const SKIP_COPY_ENTRIES = new Set([".git", ".testfaf"]);
-const SYMLINK_HEAVY_DIRS = new Set(["node_modules", ".venv", "venv", "target"]);
+const SYMLINK_HEAVY_DIRS = new Set(["node_modules", ".venv", "venv", "target", "build"]);
 
 /**
  * Fast CoW-like workspace clone: hardlinks regular files, symlinks read-only heavy

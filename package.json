@@ -10,6 +10,7 @@
   "scripts": {
     "serve": "bun run src/cli.ts serve",
     "cli": "bun run src/cli.ts",
+    "bench:langs": "bun run bench/run-language-benchmarks.ts",
     "typecheck": "bunx tsc --noEmit",
     "test": "bun test"
   },
