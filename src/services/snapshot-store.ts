@@ -1,0 +1,569 @@
+import { Database } from "bun:sqlite";
+import * as Crypto from "node:crypto";
+import * as Fs from "node:fs";
+import * as Path from "node:path";
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import { SnaptestConfig, type SnaptestConfigData } from "../config.ts";
+import {
+  InvalidInputError,
+  InvalidPathError,
+  PatchApplyError,
+  RevisionNotFound,
+  SnapshotStoreError,
+  WorkspaceNotFound,
+} from "../errors.ts";
+import type { DetectedRunner, RunnerKind, WorkspaceSummary } from "../schema.ts";
+import { RunnerDetector, walkFiles } from "./detector.ts";
+
+export interface RevisionRecord {
+  readonly workspaceId: string;
+  readonly revisionId: string;
+  readonly parentRevisionId: string | null;
+  readonly rootDir: string;
+  readonly snapshotHash: string;
+  readonly changedFiles: ReadonlyArray<string>;
+  readonly detected: DetectedRunner;
+  readonly createdAt: string;
+}
+
+export interface SnapshotStoreService {
+  readonly createWorkspace: (opts: {
+    readonly name?: string;
+    readonly files?: Record<string, string>;
+    readonly sourceDir?: string;
+    readonly gitUrl?: string;
+    readonly ref?: string;
+    readonly runnerOverride?: RunnerKind;
+  }) => Effect.Effect<
+    {
+      readonly workspaceId: string;
+      readonly revision: RevisionRecord;
+      readonly name: string;
+      readonly fileCount: number;
+    },
+    InvalidInputError | InvalidPathError | SnapshotStoreError
+  >;
+
+  readonly modifyWorkspace: (opts: {
+    readonly workspaceId: string;
+    readonly baseRevisionId?: string;
+    readonly files?: Record<string, string>;
+    readonly deletePaths?: ReadonlyArray<string>;
+    readonly patch?: string;
+    readonly runnerOverride?: RunnerKind;
+  }) => Effect.Effect<
+    {
+      readonly revision: RevisionRecord;
+      readonly parentRevisionId: string;
+      readonly changedFiles: Array<string>;
+      readonly deletedFiles: Array<string>;
+    },
+    | WorkspaceNotFound
+    | RevisionNotFound
+    | InvalidInputError
+    | InvalidPathError
+    | PatchApplyError
+    | SnapshotStoreError
+  >;
+
+  readonly getRevision: (
+    workspaceId: string,
+    revisionId?: string,
+  ) => Effect.Effect<RevisionRecord, WorkspaceNotFound | RevisionNotFound>;
+
+  readonly getWorkspaceSummary: (
+    workspaceId: string,
+  ) => Effect.Effect<WorkspaceSummary, WorkspaceNotFound>;
+
+  readonly countWorkspaces: () => Effect.Effect<number>;
+}
+
+export class SnapshotStore extends Context.Service<
+  SnapshotStore,
+  SnapshotStoreService
+>()("SnapshotStore") {}
+
+export const safeRelativePath = (
+  rawPath: string,
+): Effect.Effect<string, InvalidPathError> => {
+  const normalized = Path.posix.normalize(rawPath.replace(/\\/g, "/"));
+  if (
+    !normalized ||
+    normalized === "." ||
+    normalized.startsWith("/") ||
+    normalized.startsWith("../") ||
+    normalized.includes("/../") ||
+    normalized === ".."
+  ) {
+    return Effect.fail(
+      new InvalidPathError({
+        path: rawPath,
+        reason: "Path must be a clean relative path inside the workspace",
+      }),
+    );
+  }
+  return Effect.succeed(normalized);
+};
+
+const SKIP_COPY_ENTRIES = new Set([".git", ".snaptest"]);
+const SYMLINK_HEAVY_DIRS = new Set(["node_modules", ".venv", "venv", "target"]);
+
+/**
+ * Fast CoW-like workspace clone: hardlinks regular files, symlinks read-only heavy
+ * dependency dirs (`node_modules`, `.venv`, `target`) to avoid duplicating tens of
+ * thousands of files on every snapshot/revision.
+ */
+export const cloneDirFast = (srcDir: string, dstDir: string): void => {
+  Fs.mkdirSync(dstDir, { recursive: true });
+  const entries = Fs.readdirSync(srcDir, { withFileTypes: true });
+  for (const entry of entries) {
+    if (SKIP_COPY_ENTRIES.has(entry.name)) continue;
+    const src = Path.join(srcDir, entry.name);
+    const dst = Path.join(dstDir, entry.name);
+
+    if (entry.isSymbolicLink()) {
+      const target = Fs.readlinkSync(src);
+      const resolved = Path.isAbsolute(target)
+        ? target
+        : Path.resolve(srcDir, target);
+      Fs.symlinkSync(resolved, dst);
+      continue;
+    }
+
+    if (entry.isDirectory()) {
+      if (SYMLINK_HEAVY_DIRS.has(entry.name)) {
+        Fs.symlinkSync(Path.resolve(src), dst);
+      } else {
+        cloneDirFast(src, dst);
+      }
+      continue;
+    }
+
+    if (entry.isFile()) {
+      try {
+        Fs.linkSync(src, dst);
+      } catch {
+        Fs.copyFileSync(src, dst);
+      }
+    }
+  }
+};
+
+export const computeSnapshotHash = (
+  rootDir: string,
+): { readonly hash: string; readonly fileCount: number } => {
+  const files = walkFiles(rootDir);
+  const hasher = Crypto.createHash("sha256");
+  for (const rel of files) {
+    hasher.update(rel);
+    hasher.update("\0");
+    try {
+      hasher.update(Fs.readFileSync(Path.join(rootDir, rel)));
+    } catch {
+      // skip unreadable
+    }
+    hasher.update("\0");
+  }
+  return { hash: hasher.digest("hex"), fileCount: files.length };
+};
+
+const runCmdSync = (
+  cmd: ReadonlyArray<string>,
+  cwd?: string,
+  stdinText?: string,
+): { exitCode: number; stdout: string; stderr: string } => {
+  const proc = Bun.spawnSync([...cmd], {
+    ...(cwd !== undefined ? { cwd } : {}),
+    ...(stdinText !== undefined ? { stdin: Buffer.from(stdinText, "utf-8") } : {}),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  return {
+    exitCode: proc.exitCode,
+    stdout: proc.stdout.toString("utf-8"),
+    stderr: proc.stderr.toString("utf-8"),
+  };
+};
+
+interface WorkspaceRow {
+  id: string;
+  name: string;
+  latest_revision_id: string;
+  created_at: string;
+  updated_at: string;
+}
+
+interface RevisionRow {
+  id: string;
+  workspace_id: string;
+  parent_revision_id: string | null;
+  root_dir: string;
+  snapshot_hash: string;
+  changed_files_json: string;
+  detected_json: string;
+  created_at: string;
+}
+
+const rowToRevision = (row: RevisionRow): RevisionRecord => ({
+  workspaceId: row.workspace_id,
+  revisionId: row.id,
+  parentRevisionId: row.parent_revision_id,
+  rootDir: row.root_dir,
+  snapshotHash: row.snapshot_hash,
+  changedFiles: JSON.parse(row.changed_files_json) as Array<string>,
+  detected: JSON.parse(row.detected_json) as DetectedRunner,
+  createdAt: row.created_at,
+});
+
+export const openSnaptestDb = (cfg: SnaptestConfigData): Database => {
+  Fs.mkdirSync(cfg.dataDir, { recursive: true });
+  const db = new Database(Path.join(cfg.dataDir, "snaptest.db"), {
+    create: true,
+  });
+  db.exec("PRAGMA journal_mode = WAL;");
+  db.exec("PRAGMA busy_timeout = 5000;");
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS workspaces (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      latest_revision_id TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS revisions (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL,
+      parent_revision_id TEXT,
+      root_dir TEXT NOT NULL,
+      snapshot_hash TEXT NOT NULL,
+      changed_files_json TEXT NOT NULL,
+      detected_json TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_revisions_workspace
+      ON revisions(workspace_id, created_at);
+
+    CREATE TABLE IF NOT EXISTS shard_cache (
+      cache_key TEXT PRIMARY KEY,
+      result_json TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+  `);
+  return db;
+};
+
+export class SnaptestDb extends Context.Service<SnaptestDb, Database>()(
+  "SnaptestDb",
+) {}
+
+export const SnaptestDbLive = Layer.effect(
+  SnaptestDb,
+  Effect.gen(function* () {
+    const cfg = yield* SnaptestConfig;
+    return openSnaptestDb(cfg);
+  }),
+);
+
+export const LocalSnapshotStoreLive = Layer.effect(
+  SnapshotStore,
+  Effect.gen(function* () {
+    const cfg = yield* SnaptestConfig;
+    const db = yield* SnaptestDb;
+    const detector = yield* RunnerDetector;
+    const workspacesRoot = Path.join(cfg.dataDir, "workspaces");
+    Fs.mkdirSync(workspacesRoot, { recursive: true });
+
+    const service: SnapshotStoreService = {
+      createWorkspace: (opts) =>
+        Effect.gen(function* () {
+          const sources = [opts.files, opts.sourceDir, opts.gitUrl].filter(
+            (v) => v !== undefined,
+          );
+          if (sources.length === 0) {
+            return yield* new InvalidInputError({
+              message:
+                "upload_test requires one of `files`, `sourceDir`, or `gitUrl`",
+            });
+          }
+
+          const workspaceId = `ws_${Crypto.randomBytes(6).toString("hex")}`;
+          const revisionId = `rev_${Crypto.randomBytes(6).toString("hex")}`;
+          const revDir = Path.join(workspacesRoot, workspaceId, revisionId);
+          Fs.mkdirSync(revDir, { recursive: true });
+
+          const name =
+            opts.name ??
+            (opts.sourceDir
+              ? Path.basename(Path.resolve(opts.sourceDir))
+              : opts.gitUrl
+                ? Path.basename(opts.gitUrl, ".git")
+                : workspaceId);
+
+          if (opts.sourceDir) {
+            const absSrc = Path.resolve(opts.sourceDir);
+            if (!Fs.existsSync(absSrc) || !Fs.statSync(absSrc).isDirectory()) {
+              return yield* new InvalidInputError({
+                message: `sourceDir does not exist or is not a directory: ${opts.sourceDir}`,
+              });
+            }
+            yield* Effect.try({
+              try: () => cloneDirFast(absSrc, revDir),
+              catch: (e) =>
+                new SnapshotStoreError({
+                  operation: "cloneDirFast",
+                  message: e instanceof Error ? e.message : String(e),
+                }),
+            });
+          }
+
+          if (opts.gitUrl) {
+            const cloneArgs = [
+              "git",
+              "clone",
+              "--depth",
+              "1",
+              ...(opts.ref ? ["--branch", opts.ref] : []),
+              opts.gitUrl,
+              revDir,
+            ];
+            const res = runCmdSync(cloneArgs);
+            if (res.exitCode !== 0) {
+              return yield* new SnapshotStoreError({
+                operation: "git clone",
+                message: res.stderr.trim() || `git clone failed (${res.exitCode})`,
+              });
+            }
+            Fs.rmSync(Path.join(revDir, ".git"), { recursive: true, force: true });
+          }
+
+          if (opts.files) {
+            for (const [rawPath, content] of Object.entries(opts.files)) {
+              const safe = yield* safeRelativePath(rawPath);
+              const abs = Path.join(revDir, safe);
+              Fs.mkdirSync(Path.dirname(abs), { recursive: true });
+              Fs.writeFileSync(abs, content, "utf-8");
+            }
+          }
+
+          const { hash: snapshotHash, fileCount } = computeSnapshotHash(revDir);
+          const detected = yield* detector.detect(revDir, opts.runnerOverride);
+          const now = new Date().toISOString();
+
+          db.query(
+            `INSERT INTO workspaces (id, name, latest_revision_id, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?4)`,
+          ).run(workspaceId, name, revisionId, now);
+
+          db.query(
+            `INSERT INTO revisions (id, workspace_id, parent_revision_id, root_dir, snapshot_hash, changed_files_json, detected_json, created_at)
+             VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, ?7)`,
+          ).run(
+            revisionId,
+            workspaceId,
+            revDir,
+            snapshotHash,
+            JSON.stringify([]),
+            JSON.stringify(detected),
+            now,
+          );
+
+          return {
+            workspaceId,
+            name,
+            fileCount,
+            revision: {
+              workspaceId,
+              revisionId,
+              parentRevisionId: null,
+              rootDir: revDir,
+              snapshotHash,
+              changedFiles: [],
+              detected,
+              createdAt: now,
+            },
+          };
+        }),
+
+      modifyWorkspace: (opts) =>
+        Effect.gen(function* () {
+          if (
+            !opts.files &&
+            (!opts.deletePaths || opts.deletePaths.length === 0) &&
+            !opts.patch
+          ) {
+            return yield* new InvalidInputError({
+              message:
+                "modify_test requires at least one of `files`, `deletePaths`, or `patch`",
+            });
+          }
+
+          const base = yield* service.getRevision(
+            opts.workspaceId,
+            opts.baseRevisionId,
+          );
+
+          const revisionId = `rev_${Crypto.randomBytes(6).toString("hex")}`;
+          const revDir = Path.join(workspacesRoot, opts.workspaceId, revisionId);
+
+          yield* Effect.try({
+            try: () => cloneDirFast(base.rootDir, revDir),
+            catch: (e) =>
+              new SnapshotStoreError({
+                operation: "forkRevision",
+                message: e instanceof Error ? e.message : String(e),
+              }),
+          });
+
+          const changedSet = new Set<string>();
+          const deletedFiles: Array<string> = [];
+
+          if (opts.patch) {
+            const patchRes = runCmdSync(
+              ["git", "apply", "--whitespace=nowarn", "-"],
+              revDir,
+              opts.patch,
+            );
+            if (patchRes.exitCode !== 0) {
+              Fs.rmSync(revDir, { recursive: true, force: true });
+              return yield* new PatchApplyError({
+                message: "Failed to apply unified diff patch",
+                stderr: patchRes.stderr.trim(),
+              });
+            }
+            for (const m of opts.patch.matchAll(/^\+\+\+\s+(?:b\/)?([^\t\r\n]+)/gm)) {
+              const p = m[1]?.trim();
+              if (p && p !== "/dev/null") changedSet.add(p);
+            }
+          }
+
+          if (opts.files) {
+            for (const [rawPath, content] of Object.entries(opts.files)) {
+              const safe = yield* safeRelativePath(rawPath);
+              const abs = Path.join(revDir, safe);
+              Fs.mkdirSync(Path.dirname(abs), { recursive: true });
+              // Break hardlink before overwriting so immutable parent revision stays untouched!
+              if (Fs.existsSync(abs)) Fs.unlinkSync(abs);
+              Fs.writeFileSync(abs, content, "utf-8");
+              changedSet.add(safe);
+            }
+          }
+
+          if (opts.deletePaths) {
+            for (const rawPath of opts.deletePaths) {
+              const safe = yield* safeRelativePath(rawPath);
+              const abs = Path.join(revDir, safe);
+              if (Fs.existsSync(abs)) {
+                Fs.rmSync(abs, { force: true });
+                deletedFiles.push(safe);
+                changedSet.add(safe);
+              }
+            }
+          }
+
+          const changedFiles = Array.from(changedSet).sort();
+          const { hash: snapshotHash } = computeSnapshotHash(revDir);
+          const detected = yield* detector.detect(revDir, opts.runnerOverride);
+          const now = new Date().toISOString();
+
+          db.query(
+            `INSERT INTO revisions (id, workspace_id, parent_revision_id, root_dir, snapshot_hash, changed_files_json, detected_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)`,
+          ).run(
+            revisionId,
+            opts.workspaceId,
+            base.revisionId,
+            revDir,
+            snapshotHash,
+            JSON.stringify(changedFiles),
+            JSON.stringify(detected),
+            now,
+          );
+
+          db.query(
+            `UPDATE workspaces SET latest_revision_id = ?1, updated_at = ?2 WHERE id = ?3`,
+          ).run(revisionId, now, opts.workspaceId);
+
+          return {
+            revision: {
+              workspaceId: opts.workspaceId,
+              revisionId,
+              parentRevisionId: base.revisionId,
+              rootDir: revDir,
+              snapshotHash,
+              changedFiles,
+              detected,
+              createdAt: now,
+            },
+            parentRevisionId: base.revisionId,
+            changedFiles,
+            deletedFiles,
+          };
+        }),
+
+      getRevision: (workspaceId, revisionId) =>
+        Effect.gen(function* () {
+          const ws = db
+            .query("SELECT * FROM workspaces WHERE id = ?1")
+            .get(workspaceId) as WorkspaceRow | null;
+          if (!ws) {
+            return yield* new WorkspaceNotFound({ workspaceId });
+          }
+          const targetRevId = revisionId ?? ws.latest_revision_id;
+          const row = db
+            .query("SELECT * FROM revisions WHERE id = ?1 AND workspace_id = ?2")
+            .get(targetRevId, workspaceId) as RevisionRow | null;
+          if (!row) {
+            return yield* new RevisionNotFound({
+              workspaceId,
+              revisionId: targetRevId,
+            });
+          }
+          return rowToRevision(row);
+        }),
+
+      getWorkspaceSummary: (workspaceId) =>
+        Effect.gen(function* () {
+          const ws = db
+            .query("SELECT * FROM workspaces WHERE id = ?1")
+            .get(workspaceId) as WorkspaceRow | null;
+          if (!ws) {
+            return yield* new WorkspaceNotFound({ workspaceId });
+          }
+          const rev = db
+            .query("SELECT * FROM revisions WHERE id = ?1")
+            .get(ws.latest_revision_id) as RevisionRow | null;
+          if (!rev) {
+            return yield* new WorkspaceNotFound({ workspaceId });
+          }
+          const countRow = db
+            .query("SELECT COUNT(*) AS n FROM revisions WHERE workspace_id = ?1")
+            .get(workspaceId) as { n: number };
+
+          return {
+            workspaceId: ws.id,
+            name: ws.name,
+            latestRevisionId: ws.latest_revision_id,
+            revisionCount: countRow.n,
+            snapshotHash: rev.snapshot_hash,
+            detected: JSON.parse(rev.detected_json) as DetectedRunner,
+            createdAt: ws.created_at,
+            updatedAt: ws.updated_at,
+          };
+        }),
+
+      countWorkspaces: () =>
+        Effect.sync(() => {
+          const row = db
+            .query("SELECT COUNT(*) AS n FROM workspaces")
+            .get() as { n: number };
+          return row.n;
+        }),
+    };
+
+    return service;
+  }),
+);

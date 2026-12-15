@@ -1,0 +1,78 @@
+import * as HttpApi from "effect/http-api/HttpApi";
+import * as HttpApiEndpoint from "effect/http-api/HttpApiEndpoint";
+import * as HttpApiError from "effect/http-api/HttpApiError";
+import * as HttpApiGroup from "effect/http-api/HttpApiGroup";
+import * as Schema from "effect/Schema";
+import {
+  HealthResponse,
+  ModifyTestRequest,
+  ModifyTestResponse,
+  RunTestRequest,
+  RunTestResponse,
+  UploadTestRequest,
+  UploadTestResponse,
+  WorkspaceSummary,
+} from "../schema.ts";
+
+export const HealthEndpoint = HttpApiEndpoint.get("health", "/health", {
+  success: HealthResponse,
+});
+
+export const UploadTestEndpoint = HttpApiEndpoint.post(
+  "uploadTest",
+  "/v0/upload_test",
+  {
+    payload: UploadTestRequest,
+    success: UploadTestResponse,
+    error: [HttpApiError.BadRequest, HttpApiError.InternalServerError],
+  },
+);
+
+export const ModifyTestEndpoint = HttpApiEndpoint.post(
+  "modifyTest",
+  "/v0/modify_test",
+  {
+    payload: ModifyTestRequest,
+    success: ModifyTestResponse,
+    error: [
+      HttpApiError.BadRequest,
+      HttpApiError.NotFound,
+      HttpApiError.InternalServerError,
+    ],
+  },
+);
+
+export const RunTestEndpoint = HttpApiEndpoint.post(
+  "runTest",
+  "/v0/run_test",
+  {
+    payload: RunTestRequest,
+    success: RunTestResponse,
+    error: [
+      HttpApiError.BadRequest,
+      HttpApiError.NotFound,
+      HttpApiError.InternalServerError,
+    ],
+  },
+);
+
+export const GetWorkspaceEndpoint = HttpApiEndpoint.get(
+  "getWorkspace",
+  "/v0/workspaces/:workspaceId",
+  {
+    params: Schema.Struct({ workspaceId: Schema.String }),
+    success: WorkspaceSummary,
+    error: HttpApiError.NotFound,
+  },
+);
+
+export class SnaptestGroup extends HttpApiGroup.make("Snaptest")
+  .add(HealthEndpoint)
+  .add(UploadTestEndpoint)
+  .add(ModifyTestEndpoint)
+  .add(RunTestEndpoint)
+  .add(GetWorkspaceEndpoint) {}
+
+export class SnaptestApi extends HttpApi.make("SnaptestApi").add(
+  SnaptestGroup,
+) {}

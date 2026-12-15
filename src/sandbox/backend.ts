@@ -1,0 +1,222 @@
+import * as Crypto from "node:crypto";
+import * as Fs from "node:fs";
+import * as Path from "node:path";
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import {
+  isFirecrackerAvailable,
+  SnaptestConfig,
+  type SnaptestConfigData,
+} from "../config.ts";
+import { SandboxError } from "../errors.ts";
+import type { IsolationMode } from "../schema.ts";
+import { cloneDirFast } from "../services/snapshot-store.ts";
+import { executeInFirecrackerSnapshot } from "./firecracker.ts";
+
+export interface SandboxExecRequest {
+  readonly rootDir: string;
+  readonly cmd: ReadonlyArray<string>;
+  readonly env: Record<string, string>;
+  readonly isolation: IsolationMode;
+  readonly timeoutMs: number;
+  /** Optional shard test files so microVM backends can stream only their import closure on giant monorepos. */
+  readonly shardFiles?: ReadonlyArray<string>;
+}
+
+export interface SandboxExecResult {
+  readonly exitCode: number;
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly durationMs: number;
+  readonly timedOut: boolean;
+}
+
+export interface SandboxBackendService {
+  readonly execute: (
+    req: SandboxExecRequest,
+  ) => Effect.Effect<SandboxExecResult, SandboxError>;
+}
+
+export class SandboxBackend extends Context.Service<
+  SandboxBackend,
+  SandboxBackendService
+>()("SandboxBackend") {}
+
+const MAX_OUTPUT_BYTES = 128 * 1024;
+
+const truncateOutput = (text: string): string =>
+  text.length <= MAX_OUTPUT_BYTES
+    ? text
+    : `${text.slice(0, MAX_OUTPUT_BYTES)}\n... [truncated ${text.length - MAX_OUTPUT_BYTES} chars]`;
+
+const runSpawnWithTimeout = async (
+  cmd: ReadonlyArray<string>,
+  cwd: string,
+  env: Record<string, string>,
+  timeoutMs: number,
+): Promise<SandboxExecResult> => {
+  const startedAt = performance.now();
+  const proc = Bun.spawn([...cmd], {
+    cwd,
+    env: { ...process.env, ...env },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    try {
+      proc.kill("SIGKILL");
+    } catch {
+      // already exited
+    }
+  }, timeoutMs);
+
+  try {
+    const [stdout, stderr, exitCode] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ]);
+    return {
+      exitCode: timedOut ? 124 : exitCode,
+      stdout: truncateOutput(stdout),
+      stderr: truncateOutput(
+        timedOut ? `${stderr}\n[snaptest] shard timed out after ${timeoutMs}ms` : stderr,
+      ),
+      durationMs: Math.round(performance.now() - startedAt),
+      timedOut,
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+};
+
+/**
+ * Ephemeral sandbox overlay: clones the revision into a scratch dir on the SAME
+ * filesystem (`dataDir/shards`) so hardlinks/CoW reflinks never hit EXDEV cross-device
+ * full file copies, then removes the scratch dir right after exit.
+ */
+const withEphemeralOverlay = async <T>(
+  dataDir: string,
+  baseDir: string,
+  fn: (workDir: string) => Promise<T>,
+): Promise<T> => {
+  const shardsRoot = Path.join(dataDir, "shards");
+  Fs.mkdirSync(shardsRoot, { recursive: true });
+  const scratchDir = Path.join(
+    shardsRoot,
+    `shard-${Crypto.randomBytes(6).toString("hex")}`,
+  );
+  cloneDirFast(baseDir, scratchDir);
+  try {
+    return await fn(scratchDir);
+  } finally {
+    Fs.rmSync(scratchDir, { recursive: true, force: true });
+  }
+};
+
+/**
+ * Firecracker Unix-socket HTTP client contract (ready for R630 / Vultr bare metal).
+ * Uses `fetch(..., { unix: socketPath })` supported natively by Bun.
+ */
+export const firecrackerSocketRequest = async (
+  socketPath: string,
+  method: "PUT" | "PATCH" | "GET",
+  endpoint: string,
+  body?: unknown,
+): Promise<{ status: number; body: string }> => {
+  const res = await fetch(`http://localhost${endpoint}`, {
+    method,
+    headers: body !== undefined ? { "content-type": "application/json" } : undefined,
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+    // Bun supports Unix domain sockets via the `unix` fetch option
+    unix: socketPath,
+  } as RequestInit);
+  return { status: res.status, body: await res.text() };
+};
+
+const executeFirecracker = (
+  cfg: SnaptestConfigData,
+  req: SandboxExecRequest,
+): Effect.Effect<SandboxExecResult, SandboxError> =>
+  Effect.gen(function* () {
+    if (!isFirecrackerAvailable(cfg)) {
+      return yield* new SandboxError({
+        isolation: "firecracker",
+        message:
+          "Firecracker backend requires Linux `/dev/kvm`, `firecracker` binary, kernel (`vmlinux`), and rootfs (`rootfs.ext4`). Run `scripts/build-firecracker-rootfs.sh` or set SNAPTEST_FIRECRACKER_*.",
+      });
+    }
+    return yield* Effect.tryPromise({
+      try: () => executeInFirecrackerSnapshot(cfg, req),
+      catch: (e) =>
+        new SandboxError({
+          isolation: "firecracker",
+          message: e instanceof Error ? e.message : String(e),
+        }),
+    });
+  });
+
+export const SandboxBackendLive = Layer.effect(
+  SandboxBackend,
+  Effect.gen(function* () {
+    const cfg = yield* SnaptestConfig;
+
+    return {
+      execute: (req) => {
+        if (req.isolation === "firecracker") {
+          return executeFirecracker(cfg, req);
+        }
+
+        return Effect.tryPromise({
+          try: async () => {
+            if (req.isolation === "namespace") {
+              return withEphemeralOverlay(cfg.dataDir, req.rootDir, async (workDir) => {
+                if (!Bun.which("unshare")) {
+                  throw new Error("`unshare` binary not found for namespace isolation");
+                }
+                const nsCmd = [
+                  "unshare",
+                  "--user",
+                  "--map-root-user",
+                  "--pid",
+                  "--fork",
+                  "--mount-proc",
+                  "--",
+                  ...req.cmd,
+                ];
+                return runSpawnWithTimeout(nsCmd, workDir, req.env, req.timeoutMs);
+              });
+            }
+            // Fast path for process mode: run directly against immutable revision dir
+            // with an isolated per-shard TMPDIR (avoids copying 30k+ files per shard).
+            const shardTmp = Path.join(
+              cfg.dataDir,
+              "shards",
+              `tmp-${Crypto.randomBytes(6).toString("hex")}`,
+            );
+            Fs.mkdirSync(shardTmp, { recursive: true });
+            try {
+              return await runSpawnWithTimeout(
+                req.cmd,
+                req.rootDir,
+                { ...req.env, TMPDIR: shardTmp },
+                req.timeoutMs,
+              );
+            } finally {
+              Fs.rmSync(shardTmp, { recursive: true, force: true });
+            }
+          },
+          catch: (e) =>
+            new SandboxError({
+              isolation: req.isolation,
+              message: e instanceof Error ? e.message : String(e),
+            }),
+        });
+      },
+    };
+  }),
+);

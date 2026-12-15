@@ -1,0 +1,319 @@
+import * as Crypto from "node:crypto";
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import { SnaptestConfig } from "../config.ts";
+import type {
+  InvalidInputError,
+  InvalidPathError,
+  PatchApplyError,
+  RevisionNotFound,
+  SandboxError,
+  SnapshotStoreError,
+  WorkspaceNotFound,
+} from "../errors.ts";
+import { SandboxBackend } from "../sandbox/backend.ts";
+import type {
+  IsolationMode,
+  ModifyTestRequest,
+  ModifyTestResponse,
+  RunMode,
+  RunTestRequest,
+  RunTestResponse,
+  ShardResult,
+  UploadTestRequest,
+  UploadTestResponse,
+} from "../schema.ts";
+import { ResultCache } from "./cache.ts";
+import { RunnerDetector } from "./detector.ts";
+import { DependencyGraph } from "./graph.ts";
+import { SnapshotStore } from "./snapshot-store.ts";
+
+export interface TestOrchestratorService {
+  readonly uploadTest: (
+    req: UploadTestRequest,
+  ) => Effect.Effect<
+    UploadTestResponse,
+    InvalidInputError | InvalidPathError | SnapshotStoreError
+  >;
+
+  readonly modifyTest: (
+    req: ModifyTestRequest,
+  ) => Effect.Effect<
+    ModifyTestResponse,
+    | WorkspaceNotFound
+    | RevisionNotFound
+    | InvalidInputError
+    | InvalidPathError
+    | PatchApplyError
+    | SnapshotStoreError
+  >;
+
+  readonly runTest: (
+    req: RunTestRequest,
+  ) => Effect.Effect<
+    RunTestResponse,
+    WorkspaceNotFound | RevisionNotFound | SandboxError
+  >;
+}
+
+export class TestOrchestrator extends Context.Service<
+  TestOrchestrator,
+  TestOrchestratorService
+>()("TestOrchestrator") {}
+
+const partitionIntoShards = (
+  items: ReadonlyArray<string>,
+  requestedShards: number,
+): Array<Array<string>> => {
+  if (items.length === 0) return [];
+  const count = Math.max(1, Math.min(requestedShards, items.length));
+  const buckets: Array<Array<string>> = Array.from({ length: count }, () => []);
+  items.forEach((item, idx) => {
+    buckets[idx % count]!.push(item);
+  });
+  return buckets.filter((b) => b.length > 0);
+};
+
+export const TestOrchestratorLive = Layer.effect(
+  TestOrchestrator,
+  Effect.gen(function* () {
+    const cfg = yield* SnaptestConfig;
+    const store = yield* SnapshotStore;
+    const detector = yield* RunnerDetector;
+    const graph = yield* DependencyGraph;
+    const cache = yield* ResultCache;
+    const sandbox = yield* SandboxBackend;
+
+    return {
+      uploadTest: (req) =>
+        Effect.gen(function* () {
+          const startedAt = performance.now();
+          const created = yield* store.createWorkspace({
+            ...(req.name !== undefined ? { name: req.name } : {}),
+            ...(req.files !== undefined ? { files: req.files } : {}),
+            ...(req.sourceDir !== undefined ? { sourceDir: req.sourceDir } : {}),
+            ...(req.gitUrl !== undefined ? { gitUrl: req.gitUrl } : {}),
+            ...(req.ref !== undefined ? { ref: req.ref } : {}),
+            ...(req.runner !== undefined ? { runnerOverride: req.runner } : {}),
+          });
+
+          return {
+            workspaceId: created.workspaceId,
+            revisionId: created.revision.revisionId,
+            name: created.name,
+            snapshotHash: created.revision.snapshotHash,
+            fileCount: created.fileCount,
+            detected: created.revision.detected,
+            durationMs: Math.round(performance.now() - startedAt),
+          };
+        }),
+
+      modifyTest: (req) =>
+        Effect.gen(function* () {
+          const startedAt = performance.now();
+          const modified = yield* store.modifyWorkspace({
+            workspaceId: req.workspaceId,
+            ...(req.baseRevisionId !== undefined
+              ? { baseRevisionId: req.baseRevisionId }
+              : {}),
+            ...(req.files !== undefined ? { files: req.files } : {}),
+            ...(req.deletePaths !== undefined
+              ? { deletePaths: req.deletePaths }
+              : {}),
+            ...(req.patch !== undefined ? { patch: req.patch } : {}),
+            ...(req.runner !== undefined ? { runnerOverride: req.runner } : {}),
+          });
+
+          return {
+            workspaceId: req.workspaceId,
+            revisionId: modified.revision.revisionId,
+            parentRevisionId: modified.parentRevisionId,
+            snapshotHash: modified.revision.snapshotHash,
+            changedFiles: modified.changedFiles,
+            deletedFiles: modified.deletedFiles,
+            detected: modified.revision.detected,
+            durationMs: Math.round(performance.now() - startedAt),
+          };
+        }),
+
+      runTest: (req) =>
+        Effect.gen(function* () {
+          const startedAt = performance.now();
+          const runId = `run_${Crypto.randomBytes(6).toString("hex")}`;
+          const rev = yield* store.getRevision(req.workspaceId, req.revisionId);
+
+          const detected =
+            req.runner && req.runner !== rev.detected.kind
+              ? yield* detector.detect(rev.rootDir, req.runner)
+              : rev.detected;
+
+          const runner = detected.kind;
+          const isolation: IsolationMode =
+            req.isolation ?? cfg.defaultIsolation;
+          const mode: RunMode = req.mode ?? "all";
+          const timeoutMs = req.timeoutMs ?? cfg.defaultTimeoutMs;
+          const allTests = detected.testFiles;
+
+          let selectedTests: Array<string>;
+          if (mode === "files") {
+            selectedTests = req.files ? [...req.files] : [];
+          } else if (mode === "affected") {
+            const sel = yield* graph.selectAffectedTests({
+              rootDir: rev.rootDir,
+              allTests,
+              changedFiles: rev.changedFiles,
+            });
+            selectedTests = sel.selected;
+          } else {
+            selectedTests = [...allTests];
+          }
+
+          if (selectedTests.length === 0) {
+            return {
+              runId,
+              workspaceId: rev.workspaceId,
+              revisionId: rev.revisionId,
+              runner,
+              isolation,
+              mode,
+              ok: true,
+              passed: 0,
+              failed: 0,
+              skipped: 0,
+              totalTestsSelected: 0,
+              totalTestsInRepo: allTests.length,
+              cachedShards: 0,
+              executedShards: 0,
+              wallTimeMs: Math.round(performance.now() - startedAt),
+              summedShardMs: 0,
+              shards: [],
+            };
+          }
+
+          const desiredShards = detected.supportsSharding
+            ? Math.max(
+                1,
+                Math.min(
+                  req.shards ?? cfg.maxConcurrency,
+                  cfg.maxConcurrency,
+                  selectedTests.length,
+                ),
+              )
+            : 1;
+
+          const buckets =
+            runner === "cargo-nextest"
+              ? Array.from({ length: desiredShards }, () => selectedTests)
+              : partitionIntoShards(selectedTests, desiredShards);
+
+          const shardResults = yield* Effect.forEach(
+            buckets,
+            (shardFiles, shardIndex) =>
+              Effect.gen(function* () {
+                const cacheKey = cache.computeKey({
+                  snapshotHash: rev.snapshotHash,
+                  runner,
+                  files: shardFiles,
+                  ...(req.filter !== undefined ? { filter: req.filter } : {}),
+                  isolation,
+                });
+
+                if (!req.noCache) {
+                  const hit = yield* cache.get(cacheKey);
+                  if (hit) {
+                    return {
+                      ...hit,
+                      shardIndex,
+                      shardCount: buckets.length,
+                      cached: true,
+                      durationMs: 0,
+                    } satisfies ShardResult;
+                  }
+                }
+
+                const { cmd, env } = detector.buildShardCommand({
+                  rootDir: rev.rootDir,
+                  runner,
+                  files: shardFiles,
+                  ...(req.filter !== undefined ? { filter: req.filter } : {}),
+                  shardIndex,
+                  shardCount: buckets.length,
+                });
+
+                const exec = yield* sandbox.execute({
+                  rootDir: rev.rootDir,
+                  cmd,
+                  env,
+                  isolation,
+                  timeoutMs,
+                  shardFiles,
+                });
+
+                const counts = detector.parseOutput(
+                  runner,
+                  exec.stdout,
+                  exec.stderr,
+                  exec.exitCode,
+                );
+
+                const result: ShardResult = {
+                  shardIndex,
+                  shardCount: buckets.length,
+                  files: shardFiles,
+                  ok: exec.exitCode === 0,
+                  exitCode: exec.exitCode,
+                  cached: false,
+                  cacheKey,
+                  passed: counts.passed,
+                  failed: counts.failed,
+                  skipped: counts.skipped,
+                  durationMs: exec.durationMs,
+                  isolation,
+                  stdout: exec.stdout,
+                  stderr: exec.stderr,
+                };
+
+                if (!req.noCache && !exec.timedOut) {
+                  yield* cache.put(cacheKey, result);
+                }
+
+                return result;
+              }),
+            { concurrency: desiredShards },
+          );
+
+          const passed = shardResults.reduce((a, s) => a + s.passed, 0);
+          const failed = shardResults.reduce((a, s) => a + s.failed, 0);
+          const skipped = shardResults.reduce((a, s) => a + s.skipped, 0);
+          const cachedShards = shardResults.filter((s) => s.cached).length;
+          const executedShards = shardResults.length - cachedShards;
+          const summedShardMs = shardResults.reduce(
+            (a, s) => a + s.durationMs,
+            0,
+          );
+          const ok = shardResults.every((s) => s.ok);
+
+          return {
+            runId,
+            workspaceId: rev.workspaceId,
+            revisionId: rev.revisionId,
+            runner,
+            isolation,
+            mode,
+            ok,
+            passed,
+            failed,
+            skipped,
+            totalTestsSelected: selectedTests.length,
+            totalTestsInRepo: allTests.length,
+            cachedShards,
+            executedShards,
+            wallTimeMs: Math.round(performance.now() - startedAt),
+            summedShardMs,
+            shards: shardResults,
+          };
+        }),
+    };
+  }),
+);

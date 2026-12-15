@@ -1,0 +1,73 @@
+import * as Crypto from "node:crypto";
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import type { IsolationMode, RunnerKind, ShardResult } from "../schema.ts";
+import { SnaptestDb } from "./snapshot-store.ts";
+
+export interface ResultCacheService {
+  readonly computeKey: (opts: {
+    readonly snapshotHash: string;
+    readonly runner: RunnerKind;
+    readonly files: ReadonlyArray<string>;
+    readonly filter?: string;
+    readonly isolation: IsolationMode;
+  }) => string;
+  readonly get: (cacheKey: string) => Effect.Effect<ShardResult | null>;
+  readonly put: (cacheKey: string, result: ShardResult) => Effect.Effect<void>;
+  readonly count: () => Effect.Effect<number>;
+}
+
+export class ResultCache extends Context.Service<
+  ResultCache,
+  ResultCacheService
+>()("ResultCache") {}
+
+export const SqliteResultCacheLive = Layer.effect(
+  ResultCache,
+  Effect.gen(function* () {
+    const db = yield* SnaptestDb;
+
+    return {
+      computeKey: ({ snapshotHash, runner, files, filter, isolation }) => {
+        const hasher = Crypto.createHash("sha256");
+        hasher.update(
+          JSON.stringify({
+            v: 1,
+            snapshotHash,
+            runner,
+            files: [...files].sort(),
+            filter: filter ?? "",
+            isolation,
+          }),
+        );
+        return hasher.digest("hex");
+      },
+
+      get: (cacheKey) =>
+        Effect.sync(() => {
+          const row = db
+            .query("SELECT result_json FROM shard_cache WHERE cache_key = ?1")
+            .get(cacheKey) as { result_json: string } | null;
+          if (!row) return null;
+          return JSON.parse(row.result_json) as ShardResult;
+        }),
+
+      put: (cacheKey, result) =>
+        Effect.sync(() => {
+          db.query(
+            `INSERT OR REPLACE INTO shard_cache (cache_key, result_json, created_at)
+             VALUES (?1, ?2, ?3)`,
+          ).run(cacheKey, JSON.stringify(result), new Date().toISOString());
+        }),
+
+      count: () =>
+        Effect.sync(() => {
+          const row = db
+            .query("SELECT COUNT(*) AS n FROM shard_cache")
+            .get() as { n: number };
+          return row.n;
+        }),
+    };
+  }),
+);
