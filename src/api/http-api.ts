@@ -66,13 +66,13 @@ export const GetWorkspaceEndpoint = HttpApiEndpoint.get(
   },
 );
 
-export class SnaptestGroup extends HttpApiGroup.make("Snaptest")
+export class TestfafGroup extends HttpApiGroup.make("Testfaf")
   .add(HealthEndpoint)
   .add(UploadTestEndpoint)
   .add(ModifyTestEndpoint)
   .add(RunTestEndpoint)
   .add(GetWorkspaceEndpoint) {}
 
-export class SnaptestApi extends HttpApi.make("SnaptestApi").add(
-  SnaptestGroup,
+export class TestfafApi extends HttpApi.make("TestfafApi").add(
+  TestfafGroup,
 ) {}

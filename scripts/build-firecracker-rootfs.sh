@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-FC_DIR="${ROOT_DIR}/.snaptest/firecracker"
+FC_DIR="${ROOT_DIR}/.testfaf/firecracker"
 IMG_DIR="${FC_DIR}/images"
 STAGE_DIR="${FC_DIR}/rootfs-stage"
 
@@ -17,9 +17,9 @@ if [ ! -f "${ALPINE_TGZ}" ]; then
 fi
 tar -xzf "${ALPINE_TGZ}" -C "${STAGE_DIR}"
 
-# 2. Compile our static PID 1 vsock guest runner directly into /sbin/snaptest-init
-gcc -static -O2 -Wall -Wextra "${ROOT_DIR}/guest/init.c" -o "${STAGE_DIR}/sbin/snaptest-init"
-chmod +x "${STAGE_DIR}/sbin/snaptest-init"
+# 2. Compile our static PID 1 vsock guest runner directly into /sbin/testfaf-init
+gcc -static -O2 -Wall -Wextra "${ROOT_DIR}/guest/init.c" -o "${STAGE_DIR}/sbin/testfaf-init"
+chmod +x "${STAGE_DIR}/sbin/testfaf-init"
 
 # 3. Copy host Bun + its exact shared libraries into the rootfs (zero extra downloads!)
 mkdir -p "${STAGE_DIR}/usr/bin" "${STAGE_DIR}/usr/lib" "${STAGE_DIR}/lib64" "${STAGE_DIR}/work" "${STAGE_DIR}/tmp"
@@ -43,7 +43,7 @@ fi
 # 4. Build ext4 image directly with mkfs.ext4 -d (ZERO sudo / ZERO loop mount!)
 OUT_IMG="${IMG_DIR}/rootfs.ext4"
 rm -f "${OUT_IMG}"
-mkfs.ext4 -q -d "${STAGE_DIR}" -L snaptest "${OUT_IMG}" 256M
+mkfs.ext4 -q -d "${STAGE_DIR}" -L testfaf "${OUT_IMG}" 256M
 
 rm -rf "${STAGE_DIR}"
 ls -lh "${OUT_IMG}"

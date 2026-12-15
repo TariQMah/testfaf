@@ -2,7 +2,7 @@
 import * as Path from "node:path";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import { defaultSnaptestConfig } from "./config.ts";
+import { defaultTestfafConfig } from "./config.ts";
 import type { IsolationMode, RunnerKind } from "./schema.ts";
 import { makeCoreServicesLayer, makeServerLayer } from "./server.ts";
 import { TestOrchestrator } from "./services/orchestrator.ts";
@@ -21,14 +21,14 @@ if (command === "serve") {
   const host = flagValue("--host");
   const portRaw = flagValue("--port");
   const dataDir = flagValue("--data-dir");
-  const cfg = defaultSnaptestConfig({
+  const cfg = defaultTestfafConfig({
     ...(host ? { host } : {}),
     ...(portRaw ? { port: Number(portRaw) } : {}),
     ...(dataDir ? { dataDir } : {}),
   });
 
   console.log(
-    `[snaptest] listening on http://${cfg.host}:${cfg.port} (MCP: /mcp, OpenAPI: /openapi.json, data: ${cfg.dataDir})`,
+    `[testfaf] listening on http://${cfg.host}:${cfg.port} (MCP: /mcp, OpenAPI: /openapi.json, data: ${cfg.dataDir})`,
   );
 
   await Effect.runPromise(
@@ -37,7 +37,7 @@ if (command === "serve") {
 } else if (command === "upload") {
   const targetDir = args[1];
   if (!targetDir) {
-    console.error("Usage: snaptest upload <dir> [--runner <kind>]");
+    console.error("Usage: testfaf upload <dir> [--runner <kind>]");
     process.exit(1);
   }
   const runner = flagValue("--runner") as RunnerKind | undefined;
@@ -55,7 +55,7 @@ if (command === "serve") {
   const targetDir = args[1];
   if (!targetDir) {
     console.error(
-      "Usage: snaptest run <dir> [--shards N] [--runner <kind>] [--isolation process|namespace|firecracker] [--no-cache] [--filter <pattern>]",
+      "Usage: testfaf run <dir> [--shards N] [--runner <kind>] [--isolation process|namespace|firecracker] [--no-cache] [--filter <pattern>]",
     );
     process.exit(1);
   }
@@ -107,11 +107,11 @@ if (command === "serve") {
   );
   if (!run.ok) process.exit(1);
 } else {
-  console.log(`snaptest v0 — fast, sharded, snapshot-cached test API & MCP
+  console.log(`testfaf v0 — fast, sharded, snapshot-cached test API & MCP
 
 Commands:
-  snaptest serve [--host 127.0.0.1] [--port 8787] [--data-dir <path>]
-  snaptest upload <dir> [--runner <kind>]
-  snaptest run <dir> [--shards N] [--runner <kind>] [--no-cache] [--filter <pat>]
+  testfaf serve [--host 127.0.0.1] [--port 8787] [--data-dir <path>]
+  testfaf upload <dir> [--runner <kind>]
+  testfaf run <dir> [--shards N] [--runner <kind>] [--no-cache] [--filter <pat>]
 `);
 }

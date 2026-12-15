@@ -2,7 +2,7 @@ import * as Crypto from "node:crypto";
 import * as Fs from "node:fs";
 import * as Net from "node:net";
 import * as Path from "node:path";
-import type { SnaptestConfigData } from "../config.ts";
+import type { TestfafConfigData } from "../config.ts";
 import { walkFiles } from "../services/detector.ts";
 import { collectShardClosure } from "../services/graph.ts";
 import type { SandboxExecRequest, SandboxExecResult } from "./backend.ts";
@@ -99,7 +99,7 @@ const encodeString = (s: string): Buffer => {
 
 const isSmallWorkspace = (rootDir: string, limit: number): Array<string> | null => {
   const out: Array<string> = [];
-  const skip = new Set([".git", "node_modules", ".next", "dist", "build", ".snaptest", "target"]);
+  const skip = new Set([".git", "node_modules", ".next", "dist", "build", ".testfaf", "target"]);
   const stack: Array<{ abs: string; rel: string }> = [{ abs: rootDir, rel: "" }];
   while (stack.length > 0) {
     const { abs, rel } = stack.pop()!;
@@ -290,13 +290,13 @@ const computeImageStamp = (kernelPath: string, rootfsPath: string): string => {
 };
 
 /**
- * Boots 1 template Firecracker microVM until `/sbin/snaptest-init` prints
- * `SNAPTEST_GUEST_READY`, pauses it, and writes a reusable full snapshot
+ * Boots 1 template Firecracker microVM until `/sbin/testfaf-init` prints
+ * `TESTFAF_GUEST_READY`, pauses it, and writes a reusable full snapshot
  * (`vmstate` + CoW `mem` file). Subsequent shards restore directly from this
  * snapshot in ~10-25ms with zero kernel boot!
  */
 export const ensureBaseFirecrackerSnapshot = async (
-  cfg: SnaptestConfigData,
+  cfg: TestfafConfigData,
 ): Promise<SnapshotFiles> => {
   const stamp = computeImageStamp(
     cfg.firecrackerKernelPath,
@@ -344,7 +344,7 @@ export const ensureBaseFirecrackerSnapshot = async (
       await fcApiMustOk(apiSock, "PUT", "/boot-source", {
         kernel_image_path: Path.resolve(cfg.firecrackerKernelPath),
         boot_args:
-          "console=ttyS0 reboot=k panic=1 pci=off quiet init=/sbin/snaptest-init",
+          "console=ttyS0 reboot=k panic=1 pci=off quiet init=/sbin/testfaf-init",
       });
 
       await fcApiMustOk(apiSock, "PUT", "/drives/rootfs", {
@@ -364,7 +364,7 @@ export const ensureBaseFirecrackerSnapshot = async (
       });
 
       // Wait until PID 1 has mounted tmpfs + bound AF_VSOCK:5200
-      await waitForStdoutMarker(fc.stdout, "SNAPTEST_GUEST_READY", 15000);
+      await waitForStdoutMarker(fc.stdout, "TESTFAF_GUEST_READY", 15000);
 
       // Pause VM and capture full RAM + vCPU state snapshot
       await fcApiMustOk(apiSock, "PATCH", "/vm", { state: "Paused" });
@@ -405,7 +405,7 @@ export const ensureBaseFirecrackerSnapshot = async (
  * the shard test command inside the KVM guest, and tears down the microVM.
  */
 export const executeInFirecrackerSnapshot = async (
-  cfg: SnaptestConfigData,
+  cfg: TestfafConfigData,
   req: SandboxExecRequest,
 ): Promise<SandboxExecResult> => {
   const snap = await ensureBaseFirecrackerSnapshot(cfg);

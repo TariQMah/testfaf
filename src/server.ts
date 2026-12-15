@@ -5,13 +5,13 @@ import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 import * as HttpApiError from "effect/http-api/HttpApiError";
 import * as HttpRouter from "effect/http/HttpRouter";
 import * as Layer from "effect/Layer";
-import { SnaptestApi } from "./api/http-api.ts";
+import { TestfafApi } from "./api/http-api.ts";
 import { McpRoutesLive } from "./api/mcp.ts";
 import {
   isFirecrackerAvailable,
-  makeSnaptestConfigLayer,
-  SnaptestConfig,
-  type SnaptestConfigData,
+  makeTestfafConfigLayer,
+  TestfafConfig,
+  type TestfafConfigData,
 } from "./config.ts";
 import { SandboxBackendLive } from "./sandbox/backend.ts";
 import { SqliteResultCacheLive } from "./services/cache.ts";
@@ -24,18 +24,18 @@ import {
 import {
   LocalSnapshotStoreLive,
   SnapshotStore,
-  SnaptestDbLive,
+  TestfafDbLive,
 } from "./services/snapshot-store.ts";
 import { ResultCache } from "./services/cache.ts";
 
-export const SnaptestHandlersLive = HttpApiBuilder.group(
-  SnaptestApi,
-  "Snaptest",
+export const TestfafHandlersLive = HttpApiBuilder.group(
+  TestfafApi,
+  "Testfaf",
   (handlers) =>
     handlers
       .handle("health", () =>
         Effect.gen(function* () {
-          const cfg = yield* SnaptestConfig;
+          const cfg = yield* TestfafConfig;
           const store = yield* SnapshotStore;
           const cache = yield* ResultCache;
           const [workspaceCount, cachedShardCount] = yield* Effect.all([
@@ -44,7 +44,7 @@ export const SnaptestHandlersLive = HttpApiBuilder.group(
           ]);
           return {
             ok: true,
-            service: "snaptest",
+            service: "testfaf",
             version: "0.1.0",
             runtime: `bun-${Bun.version}`,
             cpus: Os.cpus().length,
@@ -114,10 +114,10 @@ export const SnaptestHandlersLive = HttpApiBuilder.group(
 );
 
 export const makeCoreServicesLayer = (
-  overrides?: Partial<SnaptestConfigData>,
+  overrides?: Partial<TestfafConfigData>,
 ) => {
-  const configLayer = makeSnaptestConfigLayer(overrides);
-  const dbLayer = SnaptestDbLive.pipe(Layer.provide(configLayer));
+  const configLayer = makeTestfafConfigLayer(overrides);
+  const dbLayer = TestfafDbLive.pipe(Layer.provide(configLayer));
   const detectorLayer = RunnerDetectorLive;
   const graphLayer = DependencyGraphLive;
   const cacheLayer = SqliteResultCacheLive.pipe(Layer.provide(dbLayer));
@@ -150,11 +150,11 @@ export const makeCoreServicesLayer = (
   );
 };
 
-export const makeAppRoutesLayer = (overrides?: Partial<SnaptestConfigData>) => {
+export const makeAppRoutesLayer = (overrides?: Partial<TestfafConfigData>) => {
   const core = makeCoreServicesLayer(overrides);
-  const apiLayer = HttpApiBuilder.layer(SnaptestApi, {
+  const apiLayer = HttpApiBuilder.layer(TestfafApi, {
     openapiPath: "/openapi.json",
-  }).pipe(Layer.provide(SnaptestHandlersLive));
+  }).pipe(Layer.provide(TestfafHandlersLive));
 
   return Layer.mergeAll(apiLayer, McpRoutesLive).pipe(
     HttpRouter.provideRequest(core),
@@ -162,7 +162,7 @@ export const makeAppRoutesLayer = (overrides?: Partial<SnaptestConfigData>) => {
   );
 };
 
-export const makeWebHandler = (overrides?: Partial<SnaptestConfigData>) => {
+export const makeWebHandler = (overrides?: Partial<TestfafConfigData>) => {
   const core = makeCoreServicesLayer(overrides);
   return HttpRouter.toWebHandler(
     makeAppRoutesLayer(overrides).pipe(
@@ -172,9 +172,9 @@ export const makeWebHandler = (overrides?: Partial<SnaptestConfigData>) => {
   );
 };
 
-export const makeServerLayer = (overrides?: Partial<SnaptestConfigData>) => {
-  const host = overrides?.host ?? process.env.SNAPTEST_HOST ?? "127.0.0.1";
-  const port = overrides?.port ?? Number(process.env.SNAPTEST_PORT ?? "8787");
+export const makeServerLayer = (overrides?: Partial<TestfafConfigData>) => {
+  const host = overrides?.host ?? process.env.TESTFAF_HOST ?? "127.0.0.1";
+  const port = overrides?.port ?? Number(process.env.TESTFAF_PORT ?? "8787");
   return HttpRouter.serve(makeAppRoutesLayer(overrides)).pipe(
     Layer.provide(
       BunHttpServer.layer({

@@ -2,7 +2,7 @@ import * as Crypto from "node:crypto";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import { SnaptestConfig } from "../config.ts";
+import { TestfafConfig } from "../config.ts";
 import type {
   InvalidInputError,
   InvalidPathError,
@@ -78,7 +78,7 @@ const partitionIntoShards = (
 export const TestOrchestratorLive = Layer.effect(
   TestOrchestrator,
   Effect.gen(function* () {
-    const cfg = yield* SnaptestConfig;
+    const cfg = yield* TestfafConfig;
     const store = yield* SnapshotStore;
     const detector = yield* RunnerDetector;
     const graph = yield* DependencyGraph;

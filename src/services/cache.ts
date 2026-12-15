@@ -3,7 +3,7 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import type { IsolationMode, RunnerKind, ShardResult } from "../schema.ts";
-import { SnaptestDb } from "./snapshot-store.ts";
+import { TestfafDb } from "./snapshot-store.ts";
 
 export interface ResultCacheService {
   readonly computeKey: (opts: {
@@ -26,7 +26,7 @@ export class ResultCache extends Context.Service<
 export const SqliteResultCacheLive = Layer.effect(
   ResultCache,
   Effect.gen(function* () {
-    const db = yield* SnaptestDb;
+    const db = yield* TestfafDb;
 
     return {
       computeKey: ({ snapshotHash, runner, files, filter, isolation }) => {

@@ -160,7 +160,7 @@ export const McpRoutesLive = HttpRouter.use((router) =>
           return jsonRpcOk(rpc.id, {
             protocolVersion: "2025-03-26",
             capabilities: { tools: {} },
-            serverInfo: { name: "snaptest", version: "0.1.0" },
+            serverInfo: { name: "testfaf", version: "0.1.0" },
           });
         }
 

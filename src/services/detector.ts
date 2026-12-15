@@ -55,7 +55,7 @@ const IGNORED_DIRS = new Set([
   "venv",
   "__pycache__",
   "target",
-  ".snaptest",
+  ".testfaf",
   "examples",
   "evals",
   "fixtures",
@@ -389,8 +389,8 @@ const buildShardCommandImpl: RunnerDetectorService["buildShardCommand"] = ({
 }) => {
   const env: Record<string, string> = {
     CI: "1",
-    SNAPTEST_SHARD_INDEX: String(shardIndex),
-    SNAPTEST_SHARD_COUNT: String(shardCount),
+    TESTFAF_SHARD_INDEX: String(shardIndex),
+    TESTFAF_SHARD_COUNT: String(shardCount),
   };
 
   switch (runner) {

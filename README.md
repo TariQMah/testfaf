@@ -1,4 +1,4 @@
-# snaptest
+# testfaf
 
 Fast, sharded, snapshot-cached test execution API & MCP server for coding agents — built with **Effect v4 + TypeScript (Bun)** and real **Firecracker KVM microVM snapshots**.
 
@@ -23,7 +23,7 @@ bun run serve
 
 ## Firecracker KVM MicroVMs (Linux `/dev/kvm`, zero sudo)
 
-1. Download `firecracker` (`x86_64`) and a Firecracker `vmlinux` kernel into `.snaptest/firecracker/bin/firecracker` and `.snaptest/firecracker/images/vmlinux`.
+1. Download `firecracker` (`x86_64`) and a Firecracker `vmlinux` kernel into `.testfaf/firecracker/bin/firecracker` and `.testfaf/firecracker/images/vmlinux`.
 2. Build the read-only Alpine + Bun + static `AF_VSOCK` PID 1 guest image:
    ```bash
    bash scripts/build-firecracker-rootfs.sh

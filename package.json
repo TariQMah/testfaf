@@ -1,11 +1,11 @@
 {
-  "name": "snaptest",
+  "name": "testfaf",
   "version": "0.1.0",
   "description": "Fast, sharded, snapshot-cached test execution API & MCP for coding agents (Effect v4 + TypeScript)",
   "license": "MIT",
   "type": "module",
   "bin": {
-    "snaptest": "./src/cli.ts"
+    "testfaf": "./src/cli.ts"
   },
   "scripts": {
     "serve": "bun run src/cli.ts serve",

@@ -5,7 +5,7 @@ import * as Path from "node:path";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import { SnaptestConfig, type SnaptestConfigData } from "../config.ts";
+import { TestfafConfig, type TestfafConfigData } from "../config.ts";
 import {
   InvalidInputError,
   InvalidPathError,
@@ -107,7 +107,7 @@ export const safeRelativePath = (
   return Effect.succeed(normalized);
 };
 
-const SKIP_COPY_ENTRIES = new Set([".git", ".snaptest"]);
+const SKIP_COPY_ENTRIES = new Set([".git", ".testfaf"]);
 const SYMLINK_HEAVY_DIRS = new Set(["node_modules", ".venv", "venv", "target"]);
 
 /**
@@ -217,9 +217,9 @@ const rowToRevision = (row: RevisionRow): RevisionRecord => ({
   createdAt: row.created_at,
 });
 
-export const openSnaptestDb = (cfg: SnaptestConfigData): Database => {
+export const openTestfafDb = (cfg: TestfafConfigData): Database => {
   Fs.mkdirSync(cfg.dataDir, { recursive: true });
-  const db = new Database(Path.join(cfg.dataDir, "snaptest.db"), {
+  const db = new Database(Path.join(cfg.dataDir, "testfaf.db"), {
     create: true,
   });
   db.exec("PRAGMA journal_mode = WAL;");
@@ -256,23 +256,23 @@ export const openSnaptestDb = (cfg: SnaptestConfigData): Database => {
   return db;
 };
 
-export class SnaptestDb extends Context.Service<SnaptestDb, Database>()(
-  "SnaptestDb",
+export class TestfafDb extends Context.Service<TestfafDb, Database>()(
+  "TestfafDb",
 ) {}
 
-export const SnaptestDbLive = Layer.effect(
-  SnaptestDb,
+export const TestfafDbLive = Layer.effect(
+  TestfafDb,
   Effect.gen(function* () {
-    const cfg = yield* SnaptestConfig;
-    return openSnaptestDb(cfg);
+    const cfg = yield* TestfafConfig;
+    return openTestfafDb(cfg);
   }),
 );
 
 export const LocalSnapshotStoreLive = Layer.effect(
   SnapshotStore,
   Effect.gen(function* () {
-    const cfg = yield* SnaptestConfig;
-    const db = yield* SnaptestDb;
+    const cfg = yield* TestfafConfig;
+    const db = yield* TestfafDb;
     const detector = yield* RunnerDetector;
     const workspacesRoot = Path.join(cfg.dataDir, "workspaces");
     Fs.mkdirSync(workspacesRoot, { recursive: true });

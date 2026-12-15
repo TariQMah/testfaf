@@ -6,8 +6,8 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import {
   isFirecrackerAvailable,
-  SnaptestConfig,
-  type SnaptestConfigData,
+  TestfafConfig,
+  type TestfafConfigData,
 } from "../config.ts";
 import { SandboxError } from "../errors.ts";
 import type { IsolationMode } from "../schema.ts";
@@ -84,7 +84,7 @@ const runSpawnWithTimeout = async (
       exitCode: timedOut ? 124 : exitCode,
       stdout: truncateOutput(stdout),
       stderr: truncateOutput(
-        timedOut ? `${stderr}\n[snaptest] shard timed out after ${timeoutMs}ms` : stderr,
+        timedOut ? `${stderr}\n[testfaf] shard timed out after ${timeoutMs}ms` : stderr,
       ),
       durationMs: Math.round(performance.now() - startedAt),
       timedOut,
@@ -139,7 +139,7 @@ export const firecrackerSocketRequest = async (
 };
 
 const executeFirecracker = (
-  cfg: SnaptestConfigData,
+  cfg: TestfafConfigData,
   req: SandboxExecRequest,
 ): Effect.Effect<SandboxExecResult, SandboxError> =>
   Effect.gen(function* () {
@@ -147,7 +147,7 @@ const executeFirecracker = (
       return yield* new SandboxError({
         isolation: "firecracker",
         message:
-          "Firecracker backend requires Linux `/dev/kvm`, `firecracker` binary, kernel (`vmlinux`), and rootfs (`rootfs.ext4`). Run `scripts/build-firecracker-rootfs.sh` or set SNAPTEST_FIRECRACKER_*.",
+          "Firecracker backend requires Linux `/dev/kvm`, `firecracker` binary, kernel (`vmlinux`), and rootfs (`rootfs.ext4`). Run `scripts/build-firecracker-rootfs.sh` or set TESTFAF_FIRECRACKER_*.",
       });
     }
     return yield* Effect.tryPromise({
@@ -163,7 +163,7 @@ const executeFirecracker = (
 export const SandboxBackendLive = Layer.effect(
   SandboxBackend,
   Effect.gen(function* () {
-    const cfg = yield* SnaptestConfig;
+    const cfg = yield* TestfafConfig;
 
     return {
       execute: (req) => {

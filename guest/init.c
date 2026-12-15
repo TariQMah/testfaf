@@ -359,7 +359,7 @@ int main(void) {
     return 1;
   }
 
-  printf("SNAPTEST_GUEST_READY\n");
+  printf("TESTFAF_GUEST_READY\n");
   fflush(stdout);
 
   for (;;) {

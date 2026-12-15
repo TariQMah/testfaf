@@ -5,7 +5,7 @@ import * as Context from "effect/Context";
 import * as Layer from "effect/Layer";
 import type { IsolationMode } from "./schema.ts";
 
-export interface SnaptestConfigData {
+export interface TestfafConfigData {
   readonly host: string;
   readonly port: number;
   readonly dataDir: string;
@@ -19,12 +19,12 @@ export interface SnaptestConfigData {
   readonly s3Bucket: string;
 }
 
-export class SnaptestConfig extends Context.Service<
-  SnaptestConfig,
-  SnaptestConfigData
->()("SnaptestConfig") {}
+export class TestfafConfig extends Context.Service<
+  TestfafConfig,
+  TestfafConfigData
+>()("TestfafConfig") {}
 
-const REPO_FC_DIR = Path.resolve(import.meta.dir, "..", ".snaptest", "firecracker");
+const REPO_FC_DIR = Path.resolve(import.meta.dir, "..", ".testfaf", "firecracker");
 
 const resolveDefaultFcBin = (): string => {
   const local = Path.join(REPO_FC_DIR, "bin", "firecracker");
@@ -42,54 +42,54 @@ const resolveDefaultFcRootfs = (): string => {
   return Fs.existsSync(local) ? local : "";
 };
 
-export const defaultSnaptestConfig = (
-  overrides?: Partial<SnaptestConfigData>,
-): SnaptestConfigData => {
+export const defaultTestfafConfig = (
+  overrides?: Partial<TestfafConfigData>,
+): TestfafConfigData => {
   const dataDir =
     overrides?.dataDir ??
-    process.env.SNAPTEST_DATA_DIR ??
-    Path.join(Os.tmpdir(), "snaptest-data");
+    process.env.TESTFAF_DATA_DIR ??
+    Path.join(Os.tmpdir(), "testfaf-data");
 
   const rawIso =
     overrides?.defaultIsolation ??
-    (process.env.SNAPTEST_ISOLATION as IsolationMode | undefined) ??
+    (process.env.TESTFAF_ISOLATION as IsolationMode | undefined) ??
     "process";
 
   return {
-    host: overrides?.host ?? process.env.SNAPTEST_HOST ?? "127.0.0.1",
+    host: overrides?.host ?? process.env.TESTFAF_HOST ?? "127.0.0.1",
     port:
       overrides?.port ??
-      Number(process.env.SNAPTEST_PORT ?? "8787"),
+      Number(process.env.TESTFAF_PORT ?? "8787"),
     dataDir,
     maxConcurrency:
       overrides?.maxConcurrency ??
-      Number(process.env.SNAPTEST_MAX_CONCURRENCY ?? String(Math.max(2, Os.cpus().length))),
+      Number(process.env.TESTFAF_MAX_CONCURRENCY ?? String(Math.max(2, Os.cpus().length))),
     defaultIsolation: rawIso,
     defaultTimeoutMs:
       overrides?.defaultTimeoutMs ??
-      Number(process.env.SNAPTEST_TIMEOUT_MS ?? "60000"),
+      Number(process.env.TESTFAF_TIMEOUT_MS ?? "60000"),
     firecrackerBin:
       overrides?.firecrackerBin ??
-      process.env.SNAPTEST_FIRECRACKER_BIN ??
+      process.env.TESTFAF_FIRECRACKER_BIN ??
       resolveDefaultFcBin(),
     firecrackerKernelPath:
       overrides?.firecrackerKernelPath ??
-      process.env.SNAPTEST_FIRECRACKER_KERNEL ??
+      process.env.TESTFAF_FIRECRACKER_KERNEL ??
       resolveDefaultFcKernel(),
     firecrackerRootfsPath:
       overrides?.firecrackerRootfsPath ??
-      process.env.SNAPTEST_FIRECRACKER_ROOTFS ??
+      process.env.TESTFAF_FIRECRACKER_ROOTFS ??
       resolveDefaultFcRootfs(),
-    s3Endpoint: overrides?.s3Endpoint ?? process.env.SNAPTEST_S3_ENDPOINT ?? "",
-    s3Bucket: overrides?.s3Bucket ?? process.env.SNAPTEST_S3_BUCKET ?? "",
+    s3Endpoint: overrides?.s3Endpoint ?? process.env.TESTFAF_S3_ENDPOINT ?? "",
+    s3Bucket: overrides?.s3Bucket ?? process.env.TESTFAF_S3_BUCKET ?? "",
   };
 };
 
-export const makeSnaptestConfigLayer = (
-  overrides?: Partial<SnaptestConfigData>,
-) => Layer.succeed(SnaptestConfig, defaultSnaptestConfig(overrides));
+export const makeTestfafConfigLayer = (
+  overrides?: Partial<TestfafConfigData>,
+) => Layer.succeed(TestfafConfig, defaultTestfafConfig(overrides));
 
-export const isFirecrackerAvailable = (cfg: SnaptestConfigData): boolean => {
+export const isFirecrackerAvailable = (cfg: TestfafConfigData): boolean => {
   const hasBin = Fs.existsSync(cfg.firecrackerBin) || Boolean(Bun.which(cfg.firecrackerBin));
   return Boolean(
     Fs.existsSync("/dev/kvm") &&

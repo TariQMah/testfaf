@@ -1,4 +1,4 @@
-# Using `snaptest` (Agent & MCP Instructions)
+# Using `testfaf` (Agent & MCP Instructions)
 
 Drop this file into your coding agent’s instructions (`AGENTS.md`, `CLAUDE.md`, or a custom skill) to give it sub-second, Firecracker-isolated test execution.
 
@@ -15,7 +15,7 @@ Register the Streamable HTTP MCP server in your agent client:
 ```json
 {
   "mcpServers": {
-    "snaptest": {
+    "testfaf": {
       "url": "http://127.0.0.1:8787/mcp"
     }
   }

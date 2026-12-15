@@ -4,7 +4,7 @@ import * as Fs from "node:fs";
 import * as Os from "node:os";
 import * as Path from "node:path";
 import * as Effect from "effect/Effect";
-import { defaultSnaptestConfig, isFirecrackerAvailable } from "../src/config.ts";
+import { defaultTestfafConfig, isFirecrackerAvailable } from "../src/config.ts";
 import { makeWebHandler } from "../src/server.ts";
 import { RunnerDetector, RunnerDetectorLive } from "../src/services/detector.ts";
 
@@ -29,7 +29,7 @@ afterEach(() => {
 
 describe("RunnerDetector auto-detection", () => {
   const detect = (files: Record<string, string>) => {
-    const dir = makeTempDir("snaptest-detect");
+    const dir = makeTempDir("testfaf-detect");
     for (const [rel, content] of Object.entries(files)) {
       const abs = Path.join(dir, rel);
       Fs.mkdirSync(Path.dirname(abs), { recursive: true });
@@ -93,9 +93,9 @@ describe("RunnerDetector auto-detection", () => {
   });
 });
 
-describe("snaptest HTTP + MCP end-to-end", () => {
+describe("testfaf HTTP + MCP end-to-end", () => {
   test("upload_test -> run_test -> shard cache hit -> modify_test (affected) -> patch", async () => {
-    const dataDir = makeTempDir("snaptest-e2e");
+    const dataDir = makeTempDir("testfaf-e2e");
     const web = makeWebHandler({ dataDir, maxConcurrency: 4 });
 
     try {
@@ -104,7 +104,7 @@ describe("snaptest HTTP + MCP end-to-end", () => {
       expect(healthRes.status).toBe(200);
       const health = (await healthRes.json()) as { ok: boolean; service: string };
       expect(health.ok).toBe(true);
-      expect(health.service).toBe("snaptest");
+      expect(health.service).toBe("testfaf");
 
       const openapiRes = await web.handler(
         new Request("http://local/openapi.json"),
@@ -279,7 +279,7 @@ describe("snaptest HTTP + MCP end-to-end", () => {
   });
 
   test("parallel sharding runs 4 slow test files concurrently", async () => {
-    const dataDir = makeTempDir("snaptest-shard");
+    const dataDir = makeTempDir("testfaf-shard");
     const web = makeWebHandler({ dataDir, maxConcurrency: 4 });
 
     try {
@@ -334,7 +334,7 @@ describe("snaptest HTTP + MCP end-to-end", () => {
   });
 
   test("MCP /mcp exposes upload_test, modify_test, and run_test", async () => {
-    const dataDir = makeTempDir("snaptest-mcp");
+    const dataDir = makeTempDir("testfaf-mcp");
     const web = makeWebHandler({ dataDir, maxConcurrency: 2 });
 
     try {
@@ -410,7 +410,7 @@ describe("snaptest HTTP + MCP end-to-end", () => {
   });
 
   test("Firecracker KVM snapshot restores parallel isolated microVMs (when /dev/kvm + images exist)", async () => {
-    const fcProbe = defaultSnaptestConfig();
+    const fcProbe = defaultTestfafConfig();
     if (!isFirecrackerAvailable(fcProbe)) {
       return;
     }
@@ -418,7 +418,7 @@ describe("snaptest HTTP + MCP end-to-end", () => {
     const dataDir = Path.resolve(
       import.meta.dir,
       "..",
-      ".snaptest",
+      ".testfaf",
       "fc-data",
     );
     const web = makeWebHandler({ dataDir, maxConcurrency: 4 });
