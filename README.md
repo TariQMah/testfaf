@@ -10,7 +10,7 @@ Fast, sharded, snapshot-cached test execution API & MCP server for coding agents
 - `POST /mcp` — Streamable HTTP JSON-RPC MCP endpoint exposing `upload_test`, `modify_test`, and `run_test`.
 - `GET /health` & `GET /openapi.json`.
 
-See [AGENT.md](./AGENT.md) for copy-paste coding-agent & MCP instructions and [SUPPORT.md](./SUPPORT.md) for the full language & snapshot matrix.
+See [AGENT.md](./AGENT.md) for copy-paste coding-agent & MCP instructions, [SUPPORT.md](./SUPPORT.md) for the full language & snapshot matrix, and [BENCHMARKS.md](./BENCHMARKS.md) for real 56-core `r630` + Firecracker KVM numbers.
 
 ## Quickstart
 
