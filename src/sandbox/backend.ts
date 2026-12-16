@@ -12,6 +12,7 @@ import {
 import { SandboxError } from "../errors.ts";
 import type { IsolationMode } from "../schema.ts";
 import { cloneDirFast } from "../services/snapshot-store.ts";
+import { executeInCloudflareSandbox } from "./cloudflare.ts";
 import { executeInFirecrackerSnapshot } from "./firecracker.ts";
 
 export interface SandboxExecRequest {
@@ -169,6 +170,17 @@ export const SandboxBackendLive = Layer.effect(
       execute: (req) => {
         if (req.isolation === "firecracker") {
           return executeFirecracker(cfg, req);
+        }
+
+        if (req.isolation === "cloudflare") {
+          return Effect.tryPromise({
+            try: () => executeInCloudflareSandbox(cfg, req),
+            catch: (e) =>
+              new SandboxError({
+                isolation: "cloudflare",
+                message: e instanceof Error ? e.message : String(e),
+              }),
+          });
         }
 
         return Effect.tryPromise({

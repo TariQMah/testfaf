@@ -602,4 +602,174 @@ describe("testfaf HTTP + MCP end-to-end", () => {
       await web.dispose();
     }
   });
+
+  test("Cloudflare Sandboxes backend executes parallel shards via Worker HTTP contract", async () => {
+    const dataDir = makeTempDir("testfaf-cf");
+    let receivedShards = 0;
+
+    // Local mock of deploy/cloudflare/worker.ts
+    const mockWorker = Bun.serve({
+      port: 0,
+      async fetch(req) {
+        if (req.headers.get("authorization") !== "Bearer cf-secret-123") {
+          return new Response("unauthorized", { status: 401 });
+        }
+        const body = (await req.json()) as {
+          cmd: Array<string>;
+          files: Array<{ path: string; contentBase64: string }>;
+        };
+        receivedShards++;
+        const tmp = makeTempDir("cf-mock-shard");
+        for (const f of body.files) {
+          const abs = Path.join(tmp, f.path);
+          Fs.mkdirSync(Path.dirname(abs), { recursive: true });
+          Fs.writeFileSync(abs, Buffer.from(f.contentBase64, "base64"));
+        }
+        const proc = Bun.spawnSync(body.cmd, { cwd: tmp, stdout: "pipe", stderr: "pipe" });
+        return Response.json({
+          exitCode: proc.exitCode,
+          stdout: proc.stdout.toString("utf-8"),
+          stderr: proc.stderr.toString("utf-8"),
+          durationMs: 12,
+          timedOut: false,
+        });
+      },
+    });
+
+    const web = makeWebHandler({
+      dataDir,
+      maxConcurrency: 4,
+      cloudflareSandboxUrl: `http://127.0.0.1:${mockWorker.port}`,
+      cloudflareSandboxToken: "cf-secret-123",
+    });
+
+    try {
+      const health = (await (
+        await web.handler(new Request("http://local/health"))
+      ).json()) as { cloudflareSandboxConfigured: boolean };
+      expect(health.cloudflareSandboxConfigured).toBe(true);
+
+      const up = (await (
+        await web.handler(
+          new Request("http://local/v0/upload_test", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              name: "cf-demo",
+              files: {
+                "test/a.test.ts": `import { test, expect } from "bun:test"; test("a", () => expect(1+1).toBe(2));`,
+                "test/b.test.ts": `import { test, expect } from "bun:test"; test("b", () => expect(2+2).toBe(4));`,
+              },
+            }),
+          }),
+        )
+      ).json()) as { workspaceId: string };
+
+      const run = (await (
+        await web.handler(
+          new Request("http://local/v0/run_test", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              workspaceId: up.workspaceId,
+              isolation: "cloudflare",
+              shards: 2,
+              noCache: true,
+            }),
+          }),
+        )
+      ).json()) as { ok: boolean; isolation: string; passed: number; shards: Array<unknown> };
+
+      expect(run.ok).toBe(true);
+      expect(run.isolation).toBe("cloudflare");
+      expect(run.passed).toBe(2);
+      expect(run.shards.length).toBe(2);
+      expect(receivedShards).toBe(2);
+    } finally {
+      await web.dispose();
+      mockWorker.stop(true);
+    }
+  });
+
+  test("API bearer auth, workspace list/delete GC, and file-size guard", async () => {
+    const dataDir = makeTempDir("testfaf-hardening");
+    const web = makeWebHandler({
+      dataDir,
+      apiToken: "top-secret-token",
+      maxInlineFileBytes: 1024,
+    });
+
+    try {
+      // Public /health succeeds without token
+      const h = await web.handler(new Request("http://local/health"));
+      expect(h.status).toBe(200);
+      expect(((await h.json()) as { authEnabled: boolean }).authEnabled).toBe(true);
+
+      // /v0/* and /mcp reject missing token
+      const unauthApi = await web.handler(new Request("http://local/v0/workspaces"));
+      expect(unauthApi.status).toBe(401);
+      const unauthMcp = await web.handler(
+        new Request("http://local/mcp", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+        }),
+      );
+      expect(unauthMcp.status).toBe(401);
+
+      const authHeaders = {
+        authorization: "Bearer top-secret-token",
+        "content-type": "application/json",
+      };
+
+      // Oversized inline file rejected cleanly with 400
+      const tooBig = await web.handler(
+        new Request("http://local/v0/upload_test", {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({ files: { "huge.ts": "x".repeat(2048) } }),
+        }),
+      );
+      expect(tooBig.status).toBe(400);
+
+      // Upload -> list -> delete GC -> verify removed from SQLite & disk
+      const up = (await (
+        await web.handler(
+          new Request("http://local/v0/upload_test", {
+            method: "POST",
+            headers: authHeaders,
+            body: JSON.stringify({ name: "gc-test", files: { "a.test.ts": "export {};" } }),
+          }),
+        )
+      ).json()) as { workspaceId: string };
+
+      const list = (await (
+        await web.handler(
+          new Request("http://local/v0/workspaces", { headers: authHeaders }),
+        )
+      ).json()) as { workspaces: Array<{ workspaceId: string }> };
+      expect(list.workspaces.map((w) => w.workspaceId)).toEqual([up.workspaceId]);
+
+      const wsDir = Path.join(dataDir, "workspaces", up.workspaceId);
+      expect(Fs.existsSync(wsDir)).toBe(true);
+
+      const del = await web.handler(
+        new Request(`http://local/v0/workspaces/${up.workspaceId}`, {
+          method: "DELETE",
+          headers: authHeaders,
+        }),
+      );
+      expect(del.status).toBe(200);
+      expect(Fs.existsSync(wsDir)).toBe(false);
+
+      const after = await web.handler(
+        new Request(`http://local/v0/workspaces/${up.workspaceId}`, {
+          headers: authHeaders,
+        }),
+      );
+      expect(after.status).toBe(404);
+    } finally {
+      await web.dispose();
+    }
+  });
 });

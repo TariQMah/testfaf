@@ -113,6 +113,30 @@ const resolveSpec = (
   return null;
 };
 
+const importParseCache = new Map<string, ReadonlyArray<string>>();
+const MAX_IMPORT_CACHE_ENTRIES = 120_000;
+
+const cachedExtractImports = (
+  absPath: string,
+  relFile: string,
+): ReadonlyArray<string> => {
+  try {
+    const st = Fs.statSync(absPath);
+    const key = `${st.dev}:${st.ino}:${st.size}:${st.mtimeMs}`;
+    const hit = importParseCache.get(key);
+    if (hit !== undefined) return hit;
+    const content = Fs.readFileSync(absPath, "utf-8");
+    const parsed = extractImports(relFile, content);
+    if (importParseCache.size >= MAX_IMPORT_CACHE_ENTRIES) {
+      importParseCache.clear();
+    }
+    importParseCache.set(key, parsed);
+    return parsed;
+  } catch {
+    return [];
+  }
+};
+
 const selectAffectedSync = (
   rootDir: string,
   allTests: ReadonlyArray<string>,
@@ -140,13 +164,7 @@ const selectAffectedSync = (
   const reverseDeps = new Map<string, Set<string>>();
   for (const rel of allFiles) {
     if (!/\.(?:ts|tsx|js|jsx|mts|mjs|cts|cjs|py)$/.test(rel)) continue;
-    let content: string;
-    try {
-      content = Fs.readFileSync(Path.join(rootDir, rel), "utf-8");
-    } catch {
-      continue;
-    }
-    for (const spec of extractImports(rel, content)) {
+    for (const spec of cachedExtractImports(Path.join(rootDir, rel), rel)) {
       const resolved = resolveSpec(rel, spec, allFileSet);
       if (!resolved) continue;
       let set = reverseDeps.get(resolved);

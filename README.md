@@ -21,14 +21,20 @@ bun test
 bun run serve
 ```
 
-## Firecracker KVM MicroVMs (Linux `/dev/kvm`, zero sudo)
+## Isolation Backends
 
-1. Download `firecracker` (`x86_64`) and a Firecracker `vmlinux` kernel into `.testfaf/firecracker/bin/firecracker` and `.testfaf/firecracker/images/vmlinux`.
-2. Build the read-only Alpine + Bun + static `AF_VSOCK` PID 1 guest image:
-   ```bash
-   bash scripts/build-firecracker-rootfs.sh
-   ```
-3. Run tests with `"isolation": "firecracker"` — the first run captures a base RAM+vCPU snapshot, and subsequent parallel shards restore via CoW `mmap` + `virtio-vsock` in ~100–250ms.
+`testfaf` supports 4 pluggable `isolation` backends via a single Effect service (`SandboxBackend`):
+
+| Backend | Best For | Setup |
+|---|---|---|
+| `cloudflare` | **Scale fast with $0 idle cost** (Cloudflare Sandboxes / Firecracker containers) | Deploy [deploy/cloudflare/](./deploy/cloudflare/) & set `TESTFAF_CF_SANDBOX_URL` |
+| `firecracker` | **Sub-200ms bare-metal RAM snapshots** (Linux `/dev/kvm`, zero sudo) | Place `firecracker` + `vmlinux` in `.testfaf/firecracker/` & run `bash scripts/build-firecracker-rootfs.sh` |
+| `namespace` | Local Linux PID/mount isolation | Built-in (`unshare`) |
+| `process` | Zero-setup local dev & CI | Default |
+
+### Optional Auth & Workspace Lifecycle
+- Set `TESTFAF_API_TOKEN=<secret>` to require `Authorization: Bearer <secret>` on `/v0/*` and `/mcp` (`/health` stays public).
+- Manage workspaces via `GET /v0/workspaces`, `GET /v0/workspaces/:id`, and `DELETE /v0/workspaces/:id` (cleans SQLite + snapshot disk dirs).
 
 ## License
 

@@ -25,6 +25,7 @@ export const IsolationMode = Schema.Literals([
   "process",
   "namespace",
   "firecracker",
+  "cloudflare",
 ]);
 export type IsolationMode = typeof IsolationMode.Type;
 
@@ -188,7 +189,20 @@ export const HealthResponse = Schema.Struct({
   cpus: Schema.Number,
   defaultIsolation: IsolationMode,
   firecrackerAvailable: Schema.Boolean,
+  cloudflareSandboxConfigured: Schema.Boolean,
+  authEnabled: Schema.Boolean,
   workspaceCount: Schema.Number,
   cachedShardCount: Schema.Number,
 });
 export type HealthResponse = typeof HealthResponse.Type;
+
+export const WorkspaceListResponse = Schema.Struct({
+  workspaces: Schema.Array(WorkspaceSummary),
+});
+export type WorkspaceListResponse = typeof WorkspaceListResponse.Type;
+
+export const DeleteWorkspaceResponse = Schema.Struct({
+  deleted: Schema.Boolean,
+  workspaceId: Schema.String,
+});
+export type DeleteWorkspaceResponse = typeof DeleteWorkspaceResponse.Type;

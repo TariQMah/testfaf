@@ -4,17 +4,20 @@ import * as Effect from "effect/Effect";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 import * as HttpApiError from "effect/http-api/HttpApiError";
 import * as HttpRouter from "effect/http/HttpRouter";
+import * as HttpServerRequest from "effect/http/HttpServerRequest";
+import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as Layer from "effect/Layer";
 import { TestfafApi } from "./api/http-api.ts";
 import { McpRoutesLive } from "./api/mcp.ts";
 import {
+  defaultTestfafConfig,
   isFirecrackerAvailable,
   makeTestfafConfigLayer,
   TestfafConfig,
   type TestfafConfigData,
 } from "./config.ts";
 import { SandboxBackendLive } from "./sandbox/backend.ts";
-import { SqliteResultCacheLive } from "./services/cache.ts";
+import { ResultCache, SqliteResultCacheLive } from "./services/cache.ts";
 import { RunnerDetectorLive } from "./services/detector.ts";
 import { DependencyGraphLive } from "./services/graph.ts";
 import {
@@ -26,7 +29,6 @@ import {
   SnapshotStore,
   TestfafDbLive,
 } from "./services/snapshot-store.ts";
-import { ResultCache } from "./services/cache.ts";
 
 export const TestfafHandlersLive = HttpApiBuilder.group(
   TestfafApi,
@@ -50,6 +52,8 @@ export const TestfafHandlersLive = HttpApiBuilder.group(
             cpus: Os.cpus().length,
             defaultIsolation: cfg.defaultIsolation,
             firecrackerAvailable: isFirecrackerAvailable(cfg),
+            cloudflareSandboxConfigured: Boolean(cfg.cloudflareSandboxUrl),
+            authEnabled: Boolean(cfg.apiToken),
             workspaceCount,
             cachedShardCount,
           };
@@ -101,6 +105,13 @@ export const TestfafHandlersLive = HttpApiBuilder.group(
           );
         }),
       )
+      .handle("listWorkspaces", () =>
+        Effect.gen(function* () {
+          const store = yield* SnapshotStore;
+          const workspaces = yield* store.listWorkspaces();
+          return { workspaces };
+        }),
+      )
       .handle("getWorkspace", ({ params }) =>
         Effect.gen(function* () {
           const store = yield* SnapshotStore;
@@ -110,8 +121,44 @@ export const TestfafHandlersLive = HttpApiBuilder.group(
             ),
           );
         }),
+      )
+      .handle("deleteWorkspace", ({ params }) =>
+        Effect.gen(function* () {
+          const store = yield* SnapshotStore;
+          return yield* store.deleteWorkspace(params.workspaceId).pipe(
+            Effect.catchTag("WorkspaceNotFound", () =>
+              Effect.fail(new HttpApiError.NotFound()),
+            ),
+          );
+        }),
       ),
 );
+
+const isPublicPath = (rawUrl: string): boolean => {
+  const path = rawUrl.split("?")[0] ?? rawUrl;
+  return path === "/health" || path === "/openapi.json";
+};
+
+const makeAuthMiddleware = (cfg: TestfafConfigData) =>
+  HttpRouter.middleware(
+    (httpApp) =>
+      Effect.gen(function* () {
+        if (!cfg.apiToken) return yield* httpApp;
+        const req = yield* HttpServerRequest.HttpServerRequest;
+        if (req.method.toUpperCase() === "OPTIONS" || isPublicPath(req.url)) {
+          return yield* httpApp;
+        }
+        const auth = req.headers.authorization ?? "";
+        if (auth !== `Bearer ${cfg.apiToken}`) {
+          return HttpServerResponse.jsonUnsafe(
+            { error: "Unauthorized: valid Bearer TESTFAF_API_TOKEN required" },
+            { status: 401 },
+          );
+        }
+        return yield* httpApp;
+      }),
+    { global: true },
+  );
 
 export const makeCoreServicesLayer = (
   overrides?: Partial<TestfafConfigData>,
@@ -151,21 +198,24 @@ export const makeCoreServicesLayer = (
 };
 
 export const makeAppRoutesLayer = (overrides?: Partial<TestfafConfigData>) => {
-  const core = makeCoreServicesLayer(overrides);
+  const cfg = defaultTestfafConfig(overrides);
+  const core = makeCoreServicesLayer(cfg);
   const apiLayer = HttpApiBuilder.layer(TestfafApi, {
     openapiPath: "/openapi.json",
   }).pipe(Layer.provide(TestfafHandlersLive));
 
   return Layer.mergeAll(apiLayer, McpRoutesLive).pipe(
     HttpRouter.provideRequest(core),
+    Layer.provide(makeAuthMiddleware(cfg)),
     Layer.provide(core),
   );
 };
 
 export const makeWebHandler = (overrides?: Partial<TestfafConfigData>) => {
-  const core = makeCoreServicesLayer(overrides);
+  const cfg = defaultTestfafConfig(overrides);
+  const core = makeCoreServicesLayer(cfg);
   return HttpRouter.toWebHandler(
-    makeAppRoutesLayer(overrides).pipe(
+    makeAppRoutesLayer(cfg).pipe(
       Layer.provide(Layer.mergeAll(core, BunHttpServer.layerHttpServices)),
     ),
     { disableLogger: true },
@@ -173,13 +223,12 @@ export const makeWebHandler = (overrides?: Partial<TestfafConfigData>) => {
 };
 
 export const makeServerLayer = (overrides?: Partial<TestfafConfigData>) => {
-  const host = overrides?.host ?? process.env.TESTFAF_HOST ?? "127.0.0.1";
-  const port = overrides?.port ?? Number(process.env.TESTFAF_PORT ?? "8787");
-  return HttpRouter.serve(makeAppRoutesLayer(overrides)).pipe(
+  const cfg = defaultTestfafConfig(overrides);
+  return HttpRouter.serve(makeAppRoutesLayer(cfg)).pipe(
     Layer.provide(
       BunHttpServer.layer({
-        hostname: host,
-        port,
+        hostname: cfg.host,
+        port: cfg.port,
         idleTimeout: 120,
       }),
     ),

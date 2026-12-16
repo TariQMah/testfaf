@@ -97,7 +97,10 @@ const MCP_TOOLS = [
         filter: { type: "string" },
         shards: { type: "number" },
         runner: { type: "string" },
-        isolation: { type: "string", enum: ["process", "namespace", "firecracker"] },
+        isolation: {
+          type: "string",
+          enum: ["process", "namespace", "firecracker", "cloudflare"],
+        },
         noCache: { type: "boolean" },
         timeoutMs: { type: "number" },
       },

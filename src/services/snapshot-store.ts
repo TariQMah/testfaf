@@ -77,6 +77,12 @@ export interface SnapshotStoreService {
     workspaceId: string,
   ) => Effect.Effect<WorkspaceSummary, WorkspaceNotFound>;
 
+  readonly listWorkspaces: () => Effect.Effect<Array<WorkspaceSummary>>;
+
+  readonly deleteWorkspace: (
+    workspaceId: string,
+  ) => Effect.Effect<{ readonly deleted: boolean; readonly workspaceId: string }, WorkspaceNotFound>;
+
   readonly countWorkspaces: () => Effect.Effect<number>;
 }
 
@@ -343,6 +349,11 @@ export const LocalSnapshotStoreLive = Layer.effect(
           if (opts.files) {
             for (const [rawPath, content] of Object.entries(opts.files)) {
               const safe = yield* safeRelativePath(rawPath);
+              if (Buffer.byteLength(content, "utf-8") > cfg.maxInlineFileBytes) {
+                return yield* new InvalidInputError({
+                  message: `File ${safe} exceeds maxInlineFileBytes (${cfg.maxInlineFileBytes})`,
+                });
+              }
               const abs = Path.join(revDir, safe);
               Fs.mkdirSync(Path.dirname(abs), { recursive: true });
               Fs.writeFileSync(abs, content, "utf-8");
@@ -443,6 +454,11 @@ export const LocalSnapshotStoreLive = Layer.effect(
           if (opts.files) {
             for (const [rawPath, content] of Object.entries(opts.files)) {
               const safe = yield* safeRelativePath(rawPath);
+              if (Buffer.byteLength(content, "utf-8") > cfg.maxInlineFileBytes) {
+                return yield* new InvalidInputError({
+                  message: `File ${safe} exceeds maxInlineFileBytes (${cfg.maxInlineFileBytes})`,
+                });
+              }
               const abs = Path.join(revDir, safe);
               Fs.mkdirSync(Path.dirname(abs), { recursive: true });
               // Break hardlink before overwriting so immutable parent revision stays untouched!
@@ -553,6 +569,51 @@ export const LocalSnapshotStoreLive = Layer.effect(
             createdAt: ws.created_at,
             updatedAt: ws.updated_at,
           };
+        }),
+
+      listWorkspaces: () =>
+        Effect.sync(() => {
+          const rows = db
+            .query("SELECT * FROM workspaces ORDER BY updated_at DESC LIMIT 200")
+            .all() as Array<WorkspaceRow>;
+          const out: Array<WorkspaceSummary> = [];
+          for (const ws of rows) {
+            const rev = db
+              .query("SELECT * FROM revisions WHERE id = ?1")
+              .get(ws.latest_revision_id) as RevisionRow | null;
+            if (!rev) continue;
+            const countRow = db
+              .query("SELECT COUNT(*) AS n FROM revisions WHERE workspace_id = ?1")
+              .get(ws.id) as { n: number };
+            out.push({
+              workspaceId: ws.id,
+              name: ws.name,
+              latestRevisionId: ws.latest_revision_id,
+              revisionCount: countRow.n,
+              snapshotHash: rev.snapshot_hash,
+              detected: JSON.parse(rev.detected_json) as DetectedRunner,
+              createdAt: ws.created_at,
+              updatedAt: ws.updated_at,
+            });
+          }
+          return out;
+        }),
+
+      deleteWorkspace: (workspaceId) =>
+        Effect.gen(function* () {
+          const ws = db
+            .query("SELECT id FROM workspaces WHERE id = ?1")
+            .get(workspaceId) as { id: string } | null;
+          if (!ws) {
+            return yield* new WorkspaceNotFound({ workspaceId });
+          }
+          db.query("DELETE FROM revisions WHERE workspace_id = ?1").run(workspaceId);
+          db.query("DELETE FROM workspaces WHERE id = ?1").run(workspaceId);
+          Fs.rmSync(Path.join(workspacesRoot, workspaceId), {
+            recursive: true,
+            force: true,
+          });
+          return { deleted: true, workspaceId };
         }),
 
       countWorkspaces: () =>

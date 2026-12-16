@@ -9,4 +9,6 @@ export * from "./services/snapshot-store.ts";
 export * from "./services/cache.ts";
 export * from "./services/orchestrator.ts";
 export * from "./sandbox/backend.ts";
+export * from "./sandbox/cloudflare.ts";
+export * from "./sandbox/firecracker.ts";
 export * from "./server.ts";

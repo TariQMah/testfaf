@@ -4,6 +4,7 @@ import * as HttpApiError from "effect/http-api/HttpApiError";
 import * as HttpApiGroup from "effect/http-api/HttpApiGroup";
 import * as Schema from "effect/Schema";
 import {
+  DeleteWorkspaceResponse,
   HealthResponse,
   ModifyTestRequest,
   ModifyTestResponse,
@@ -11,6 +12,7 @@ import {
   RunTestResponse,
   UploadTestRequest,
   UploadTestResponse,
+  WorkspaceListResponse,
   WorkspaceSummary,
 } from "../schema.ts";
 
@@ -56,6 +58,14 @@ export const RunTestEndpoint = HttpApiEndpoint.post(
   },
 );
 
+export const ListWorkspacesEndpoint = HttpApiEndpoint.get(
+  "listWorkspaces",
+  "/v0/workspaces",
+  {
+    success: WorkspaceListResponse,
+  },
+);
+
 export const GetWorkspaceEndpoint = HttpApiEndpoint.get(
   "getWorkspace",
   "/v0/workspaces/:workspaceId",
@@ -66,12 +76,24 @@ export const GetWorkspaceEndpoint = HttpApiEndpoint.get(
   },
 );
 
+export const DeleteWorkspaceEndpoint = HttpApiEndpoint.delete(
+  "deleteWorkspace",
+  "/v0/workspaces/:workspaceId",
+  {
+    params: Schema.Struct({ workspaceId: Schema.String }),
+    success: DeleteWorkspaceResponse,
+    error: HttpApiError.NotFound,
+  },
+);
+
 export class TestfafGroup extends HttpApiGroup.make("Testfaf")
   .add(HealthEndpoint)
   .add(UploadTestEndpoint)
   .add(ModifyTestEndpoint)
   .add(RunTestEndpoint)
-  .add(GetWorkspaceEndpoint) {}
+  .add(ListWorkspacesEndpoint)
+  .add(GetWorkspaceEndpoint)
+  .add(DeleteWorkspaceEndpoint) {}
 
 export class TestfafApi extends HttpApi.make("TestfafApi").add(
   TestfafGroup,
