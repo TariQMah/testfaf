@@ -309,6 +309,7 @@ export const TestOrchestratorLive = Layer.effect(
                   isolation,
                   timeoutMs,
                   shardFiles,
+                  shardIndex,
                 });
 
                 const noMatch = matchedNoTests(runner, `${exec.stdout}\n${exec.stderr}`, exec.exitCode);
