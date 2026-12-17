@@ -22,7 +22,7 @@ inputs:
     description: "Optional explicit runner override (e.g. bun, vitest, jest, pytest, go-test, cargo-nextest, ctest)"
     required: false
   mode:
-    description: "Run mode: all or files"
+    description: "Run mode: all, affected, or files"
     required: false
   files:
     description: "Comma-separated test files when mode is files"
@@ -96,7 +96,8 @@ runs:
     - id: run
       shell: bash
       env:
-        INPUT_TOKEN: ${{ inputs.token }}
+        # Through the environment, so the token never appears in a command line.
+        TESTFAF_API_TOKEN: ${{ inputs.token || env.TESTFAF_API_TOKEN }}
         INPUT_URL: ${{ inputs.url }}
         INPUT_DIRECTORY: ${{ inputs.directory }}
         INPUT_NAME: ${{ inputs.name }}
@@ -113,9 +114,8 @@ runs:
         INPUT_KEEP_WORKSPACE: ${{ inputs.keep-workspace }}
       run: |
         set -euo pipefail
-        args=("${INPUT_DIRECTORY:-.}")
-        if [ -n "${INPUT_URL:-}" ]; then args+=(--url "$INPUT_URL"); fi
-        if [ -n "${INPUT_TOKEN:-}" ]; then args+=(--token "$INPUT_TOKEN"); fi
+        [ -n "${INPUT_URL:-}" ] || { echo "::error::url is required"; exit 1; }
+        args=("${INPUT_DIRECTORY:-.}" --url "$INPUT_URL")
         if [ -n "${INPUT_NAME:-}" ]; then
           args+=(--name "$INPUT_NAME")
         elif [ -n "${GITHUB_REPOSITORY:-}" ]; then

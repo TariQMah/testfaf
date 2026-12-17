@@ -5,6 +5,7 @@ import * as Path from "node:path";
 import {
   collectWorkspaceFiles,
   emitGithubActionsOutputs,
+  formatCiConsoleReport,
   formatGithubAnnotations,
   formatGithubSummary,
   RemoteApiError,
@@ -71,6 +72,15 @@ describe("collectWorkspaceFiles", () => {
     const collected = collectWorkspaceFiles(dir, { maxFileBytes: 1024 });
     expect(Object.keys(collected.files)).toEqual(["src/app.ts"]);
     expect(collected.skippedLarge).toBe(1);
+  });
+
+  test("keeps names that contain two dots, in and outside git", () => {
+    for (const git of [true, false]) {
+      const dir = makeTempDir("testfaf-ci-dots-");
+      if (git) Bun.spawnSync(["git", "init", "-q"], { cwd: dir });
+      writeFiles(dir, { "test/fix..data.ts": "export const d = 1;\n", "a..b/c.ts": "export const c = 1;\n" });
+      expect(Object.keys(collectWorkspaceFiles(dir).files).sort()).toEqual(["a..b/c.ts", "test/fix..data.ts"]);
+    }
   });
 
   test("throws a helpful error when total payload size is exceeded", () => {
@@ -289,7 +299,7 @@ describe("GitHub Actions outputs & CLI zero-dependency execution", () => {
             skipped: 0,
             durationMs: 250,
             isolation: "cloudflare" as const,
-            stdout: "",
+            stdout: "::error title=x::y",
             stderr: "Expected 1 to be 2\n100% broken",
           },
         ],
@@ -306,8 +316,24 @@ describe("GitHub Actions outputs & CLI zero-dependency execution", () => {
 
     const annotations = formatGithubAnnotations(failedResult.run);
     expect(annotations).toEqual([
-      "::error file=test/fail.test.ts,title=testfaf shard 1/1 failed (exit 1)::Expected 1 to be 2%0A100%25 broken",
+      "::error file=test/fail.test.ts,title=testfaf shard 1/1 failed (exit 1)::Expected 1 to be 2%0A100%25 broken%0A::error title=x::y",
     ]);
+
+    // Under GitHub Actions, a test's own output cannot issue workflow commands.
+    const report = formatCiConsoleReport(failedResult, { GITHUB_ACTIONS: "true" });
+    const stop = report.match(/^::stop-commands::([0-9a-f]{32})$/m)?.[1];
+    expect(stop).toBeDefined();
+    const start = report.indexOf(`::stop-commands::${stop}`);
+    const resume = report.indexOf(`\n::${stop}::`);
+    expect(start).toBeGreaterThan(0);
+    expect(report.indexOf("::error title=x::y")).toBeGreaterThan(start);
+    expect(report.indexOf("::error title=x::y")).toBeLessThan(resume);
+    expect(formatCiConsoleReport(failedResult, { GITHUB_ACTIONS: "true" })).not.toContain(`::stop-commands::${stop}`);
+    expect(formatCiConsoleReport(failedResult, {})).not.toContain("::stop-commands::");
+    expect(report).not.toContain("did not upload");
+    expect(formatCiConsoleReport({ ...failedResult, skippedLarge: 2, skippedBinary: 1 }, {})).toContain(
+      "[testfaf] did not upload 3 file(s): 2 too large, 1 binary",
+    );
 
     emitGithubActionsOutputs(failedResult, {
       GITHUB_STEP_SUMMARY: summaryPath,
@@ -343,7 +369,7 @@ describe("GitHub Actions outputs & CLI zero-dependency execution", () => {
       fetch: (req) => web.handler(req),
     });
 
-    const runCli = async () => {
+    const runCli = async (auth: Array<string> = ["--token", "cli-token"], env: Record<string, string> = {}) => {
       const proc = Bun.spawn(
         [
           "bun",
@@ -353,12 +379,11 @@ describe("GitHub Actions outputs & CLI zero-dependency execution", () => {
           projectDir,
           "--url",
           `http://127.0.0.1:${server.port}`,
-          "--token",
-          "cli-token",
+          ...auth,
           "--runner",
           "bun",
         ],
-        { stdout: "pipe", stderr: "pipe" },
+        { stdout: "pipe", stderr: "pipe", env: { ...process.env, TESTFAF_API_TOKEN: "", GITHUB_ACTIONS: "", ...env } },
       );
       const [stdout, stderr, exitCode] = await Promise.all([
         new Response(proc.stdout).text(),
@@ -373,6 +398,15 @@ describe("GitHub Actions outputs & CLI zero-dependency execution", () => {
       expect(pass.stderr).toBe("");
       expect(pass.exitCode).toBe(0);
       expect(pass.stdout).toContain("[testfaf] PASS");
+
+      // The action passes the token through the environment, not the command line.
+      const viaEnv = await runCli([], { TESTFAF_API_TOKEN: "cli-token" });
+      expect([viaEnv.exitCode, viaEnv.stderr]).toEqual([0, ""]);
+
+      // A flag followed by another flag is a missing value, not a silently dropped one.
+      const missing = await runCli(["--token", "--no-cache"]);
+      expect(missing.exitCode).toBe(1);
+      expect(missing.stderr).toContain('Missing value for --token (got "--no-cache"');
 
       // Break the test and verify non-zero exit code.
       writeFiles(projectDir, {

@@ -10,11 +10,18 @@ import type { IsolationMode, RunMode, RunnerKind } from "./schema.ts";
 const args = process.argv.slice(2);
 const command = args[0] ?? "help";
 
+/** `--name value` or `--name=value`; the second form takes a value that starts with `--`. */
 const flagValue = (name: string): string | undefined => {
+  const inline = args.find((a) => a.startsWith(`${name}=`));
+  if (inline !== undefined) return inline.slice(name.length + 1);
   const idx = args.indexOf(name);
   if (idx < 0) return undefined;
   const val = args[idx + 1];
-  return val && !val.startsWith("--") ? val : undefined;
+  if (val === undefined || val.startsWith("--")) {
+    console.error(`Missing value for ${name}${val === undefined ? "" : ` (got "${val}"; write ${name}=${val} to pass it)`}`);
+    process.exit(1);
+  }
+  return val;
 };
 
 const hasFlag = (name: string): boolean => args.includes(name);

@@ -1,3 +1,4 @@
+import * as Crypto from "node:crypto";
 import * as Fs from "node:fs";
 import * as Path from "node:path";
 import type {
@@ -137,7 +138,8 @@ export const collectWorkspaceFiles = (
   let skippedLarge = 0;
 
   for (const rel of candidates) {
-    if (rel.startsWith("/") || rel.includes("..")) continue;
+    // A name such as `fix..data.ts` is fine; only a `..` segment leaves the project.
+    if (Path.isAbsolute(rel) || rel.split(/[\\/]/).includes("..")) continue;
     const abs = Path.join(absRoot, rel);
     let st: Fs.Stats;
     try {
@@ -482,7 +484,20 @@ export const emitGithubActionsOutputs = (
   }
 };
 
-export const formatCiConsoleReport = (result: RemoteCiResult): string => {
+/**
+ * Raw test output, kept from being read as workflow commands under GitHub Actions: a test that
+ * prints `::error::` or `::add-mask::` must not create annotations or change the job.
+ */
+const rawOutput = (text: string, env: Record<string, string | undefined>): string => {
+  if (env.GITHUB_ACTIONS !== "true") return text;
+  const token = Crypto.randomBytes(16).toString("hex");
+  return `::stop-commands::${token}\n${text}\n::${token}::`;
+};
+
+export const formatCiConsoleReport = (
+  result: RemoteCiResult,
+  env: Record<string, string | undefined> = process.env,
+): string => {
   const { run, uploaded } = result;
   const speedup =
     run.wallTimeMs > 0 ? `${(run.summedShardMs / run.wallTimeMs).toFixed(1)}x` : "1.0x";
@@ -490,6 +505,12 @@ export const formatCiConsoleReport = (result: RemoteCiResult): string => {
     `[testfaf] ${run.ok ? "PASS" : "FAIL"} (${run.runner}, ${run.isolation}) — ${run.passed} passed, ${run.failed} failed, ${run.skipped} skipped`,
     `[testfaf] ${run.shards.length} shard(s) (${run.cachedShards} cached, ${run.executedShards} executed) in ${formatMs(run.wallTimeMs)} (summed ${formatMs(run.summedShardMs)}, ${speedup}) · uploaded ${uploaded.fileCount} files in ${formatMs(uploaded.durationMs)}`,
   ];
+  const notUploaded = result.skippedLarge + result.skippedBinary;
+  if (notUploaded > 0) {
+    lines.push(
+      `[testfaf] did not upload ${notUploaded} file(s): ${result.skippedLarge} too large, ${result.skippedBinary} binary`,
+    );
+  }
   if (run.message) {
     lines.push(`[testfaf] ${run.message}`);
   }
@@ -497,7 +518,7 @@ export const formatCiConsoleReport = (result: RemoteCiResult): string => {
     if (shard.ok) continue;
     lines.push(
       `\n--- shard ${shard.shardIndex + 1}/${shard.shardCount} (exit ${shard.exitCode}) [${shard.files.join(", ")}] ---`,
-      shardLogSnippet(shard),
+      rawOutput(shardLogSnippet(shard), env),
     );
   }
   return lines.join("\n");
