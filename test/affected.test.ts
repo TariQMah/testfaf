@@ -75,6 +75,26 @@ describe("affected selection", () => {
     }
   });
 
+  test("runs everything when a config-loaded file that a test also imports reaches the change", () => {
+    const setup = { "a.test.ts": `import "./setup"; ${direct}`, "setup.ts": `import { a } from "./src/a"; a();` };
+    for (const config of [
+      { "vitest.config.ts": `export default { test: { setupFiles: ["./setup.ts"] } }` },
+      { "vitest.workspace.ts": `export default [{ test: { setupFiles: ["./setup"] } }]` },
+      { "jest.config.json": `{"setupFiles":["<rootDir>/setup.ts"]}` },
+    ]) {
+      expect(select({ ...setup, ...config }, ["src/a.ts"])).toEqual(ALL);
+    }
+    const plugin = { "a.test.ts": `import "./plugin"; ${direct}`, "plugin.ts": `import { a } from "./src/a"; a();` };
+    expect(select({ ...plugin, "vitest.config.ts": `import p from "./plugin"; export default { plugins: [p] }` }, ["src/a.ts"])).toEqual(ALL);
+  });
+
+  test("a test importing a file the graph cannot read is untraced, but data files are leaves", () => {
+    const comp = { "a.test.ts": direct, "Comp.vue": `<script setup>import { a } from "./src/a"</script>` };
+    expect(select({ ...comp, "z.test.ts": `import C from "./Comp.vue"; C;` }, ["src/a.ts"])).toEqual(ALL);
+    const data = { "a.test.ts": direct, "data.json": "{}", "s.css": "" };
+    expect(select({ ...data, "z.test.ts": `import d from "./data.json"; import "./s.css"; d;` }, ["src/a.ts"])).toEqual(["a.test.ts"]);
+  });
+
   test("a workspace package counts as untraced even when it is listed as a dependency", () => {
     const files = {
       "package.json": `{"dependencies":{"lib":"workspace:*"}}`,

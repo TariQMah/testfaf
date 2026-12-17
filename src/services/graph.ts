@@ -40,12 +40,6 @@ const GLOBAL_INVALIDATORS = new Set([
   "playwright.config.ts",
   "jest.config.ts",
   "jest.config.js",
-  "pyproject.toml",
-  "conftest.py",
-  "Cargo.toml",
-  "Cargo.lock",
-  "go.mod",
-  "go.sum",
 ]);
 
 const EXT_CANDIDATES = [
@@ -56,7 +50,6 @@ const EXT_CANDIDATES = [
   ".jsx",
   ".mts",
   ".mjs",
-  ".py",
   "/index.ts",
   "/index.tsx",
   "/index.js",
@@ -89,19 +82,6 @@ const resolveSpec = (
   allFileSet: ReadonlySet<string>,
 ): string | null => {
   const fromDir = Path.posix.dirname(fromRel);
-
-  if (fromRel.endsWith(".py")) {
-    const normalized = spec.replace(/^\.+/, "").replace(/\./g, "/");
-    for (const cand of [
-      `${normalized}.py`,
-      `${normalized}/__init__.py`,
-      Path.posix.normalize(Path.posix.join(fromDir, `${normalized}.py`)),
-    ]) {
-      if (allFileSet.has(cand)) return cand;
-    }
-    return null;
-  }
-
   const stripped = spec.replace(/\.(?:js|jsx|mjs|cjs)$/, "");
   const bases = [
     Path.posix.normalize(Path.posix.join(fromDir, spec)),
@@ -117,6 +97,13 @@ const resolveSpec = (
 };
 
 const CODE_FILE = /\.(?:ts|tsx|js|jsx|mts|mjs|cts|cjs)$/;
+
+/** Imported files that import nothing themselves, so the graph need not read them. */
+const LEAF_FILE = /\.(?:json|css|scss|sass|less|png|jpe?g|gif|webp|avif|ico|bmp|woff2?|ttf|otf|eot|txt|wasm)$/i;
+
+/** Files where a runner's config (and so its setup files) can be written. */
+const CONFIG_FILE =
+  /(?:^|\/)(?:[^/]*\.config\.(?:[cm]?[jt]s|json)|vitest\.(?:workspace|projects)\.(?:[cm]?[jt]s|json)|bunfig\.toml|\.[^/]*rc(?:\.(?:json|[cm]?js|ya?ml))?)$/;
 
 /** Runners whose tests reach the code through JS/TS imports, which is all the graph can read. */
 const GRAPH_RUNNERS = new Set<RunnerKind>(["bun", "vitest", "jest", "node-test"]);
@@ -256,9 +243,10 @@ const selectAffectedSync = (
         continue;
       }
       const target = resolveSpec(rel, spec, allFileSet);
-      if (!target) {
+      // A file the graph cannot read (.vue, .svelte, .mdx, ...) may import anything.
+      if (!target || (!CODE_FILE.test(target) && !LEAF_FILE.test(target))) {
         unclear.add(rel);
-        continue;
+        if (!target) continue;
       }
       let set = importers.get(target);
       if (!set) importers.set(target, (set = new Set()));
@@ -274,13 +262,16 @@ const selectAffectedSync = (
   };
 
   const testSet = new Set(allTests);
+  const configText = configTexts(rootDir, allFiles);
   for (const file of changedFiles) {
     const reached = dependents([file]);
     if (![...reached].some((f) => testSet.has(f))) {
       return everything(`No test imports ${file}, so its effect is unclear`);
     }
-    // A setup file named in the runner's config runs before every test.
-    const entry = [...reached].find((f) => !testSet.has(f) && !importers.has(f) && namedInConfig(rootDir, allFiles, f));
+    // A config file, or a setup file it names, runs before every test, even if a test imports it too.
+    const entry = [...reached].find(
+      (f) => !testSet.has(f) && (LOADED_BY_RUNNER.test(f) || CONFIG_FILE.test(f) || namedInConfig(configText, f)),
+    );
     if (entry) return everything(`${file} is used by ${entry}, which the test config loads`);
   }
 
@@ -292,17 +283,30 @@ const selectAffectedSync = (
   };
 };
 
-const namedInConfig = (rootDir: string, files: ReadonlyArray<string>, target: string): boolean => {
-  const stem = Path.posix.basename(target).replace(CODE_FILE, "");
-  return files.some((f) => {
-    const base = Path.posix.basename(f);
-    if (base === "package.json") {
-      const { jest, vitest, scripts } = readJson(Path.join(rootDir, f));
-      return JSON.stringify([jest, vitest, scripts]).includes(stem);
+/** The text of every place a runner's config can name a file. */
+const configTexts = (rootDir: string, files: ReadonlyArray<string>): Array<string> => {
+  const texts: Array<string> = [];
+  for (const f of files) {
+    if (Path.posix.basename(f) === "package.json") {
+      const { jest, vitest, mocha, ava, scripts } = readJson(Path.join(rootDir, f));
+      texts.push(JSON.stringify([jest, vitest, mocha, ava, scripts]));
+    } else if (CONFIG_FILE.test(f)) {
+      try {
+        texts.push(Fs.readFileSync(Path.join(rootDir, f), "utf-8"));
+      } catch {
+        // ignore
+      }
     }
-    if (!/\.config\.[cm]?[jt]s$/.test(base) && base !== "bunfig.toml") return false;
-    return Fs.readFileSync(Path.join(rootDir, f), "utf-8").includes(stem);
-  });
+  }
+  return texts;
+};
+
+/** Whether any config names `target`, e.g. `setupFiles: ["./test/setup.ts"]`. */
+const namedInConfig = (texts: ReadonlyArray<string>, target: string): boolean => {
+  const stem = Path.posix.basename(target).replace(CODE_FILE, "");
+  const escaped = stem.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const named = new RegExp(`(?:^|[/"'\`\\s])${escaped}(?:\\.[cm]?[jt]sx?)?(?=$|["'\`\\s,;\\]])`, "m");
+  return texts.some((t) => named.test(t));
 };
 
 const resolveSpecOnDisk = (
