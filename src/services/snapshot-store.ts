@@ -15,7 +15,8 @@ import {
   WorkspaceNotFound,
 } from "../errors.ts";
 import type { DetectedRunner, RunnerKind, WorkspaceSummary } from "../schema.ts";
-import { RunnerDetector, walkFiles } from "./detector.ts";
+import { RunnerDetector } from "./detector.ts";
+import { computeSnapshotHash } from "./fingerprint.ts";
 
 export interface RevisionRecord {
   readonly workspaceId: string;
@@ -131,9 +132,14 @@ const SYMLINK_HEAVY_DIRS = new Set(["node_modules", ".venv", "venv", "target", "
 /**
  * Fast CoW-like workspace clone: hardlinks regular files, symlinks read-only heavy
  * dependency dirs (`node_modules`, `.venv`, `target`) to avoid duplicating tens of
- * thousands of files on every snapshot/revision.
+ * thousands of files on every snapshot/revision. `copy` is for the user's own folder: a
+ * hardlink to it would let a later save there change the revision.
  */
-export const cloneDirFast = (srcDir: string, dstDir: string): void => {
+export const cloneDirFast = (
+  srcDir: string,
+  dstDir: string,
+  copy = false,
+): void => {
   Fs.mkdirSync(dstDir, { recursive: true });
   const entries = Fs.readdirSync(srcDir, { withFileTypes: true });
   for (const entry of entries) {
@@ -154,12 +160,16 @@ export const cloneDirFast = (srcDir: string, dstDir: string): void => {
       if (SYMLINK_HEAVY_DIRS.has(entry.name)) {
         Fs.symlinkSync(Path.resolve(src), dst);
       } else {
-        cloneDirFast(src, dst);
+        cloneDirFast(src, dst, copy);
       }
       continue;
     }
 
     if (entry.isFile()) {
+      if (copy) {
+        Fs.copyFileSync(src, dst, Fs.constants.COPYFILE_FICLONE);
+        continue;
+      }
       try {
         Fs.linkSync(src, dst);
       } catch {
@@ -169,22 +179,31 @@ export const cloneDirFast = (srcDir: string, dstDir: string): void => {
   }
 };
 
-export const computeSnapshotHash = (
-  rootDir: string,
-): { readonly hash: string; readonly fileCount: number } => {
-  const files = walkFiles(rootDir);
-  const hasher = Crypto.createHash("sha256");
-  for (const rel of files) {
-    hasher.update(rel);
-    hasher.update("\0");
-    try {
-      hasher.update(Fs.readFileSync(Path.join(rootDir, rel)));
-    } catch {
-      // skip unreadable
+/**
+ * Makes sure a change to `rel` stays inside `rootDir`. Heavy folders such as `build` are links
+ * to an earlier revision or to the user's own folder, so writing through one would change
+ * files that are not ours. Each linked folder on the way becomes a real one: its files are
+ * copied and its subfolders linked.
+ */
+const ownPath = (rootDir: string, rel: string): void => {
+  let dir = rootDir;
+  for (const part of rel.split("/").slice(0, -1)) {
+    dir = Path.join(dir, part);
+    const stat = Fs.lstatSync(dir, { throwIfNoEntry: false });
+    if (!stat) return;
+    if (!stat.isSymbolicLink()) continue;
+    const target = Fs.realpathSync(dir);
+    if (!Fs.statSync(target).isDirectory()) return;
+    Fs.unlinkSync(dir);
+    Fs.mkdirSync(dir);
+    for (const entry of Fs.readdirSync(target, { withFileTypes: true })) {
+      const src = Path.join(target, entry.name);
+      const dst = Path.join(dir, entry.name);
+      if (entry.isFile()) Fs.copyFileSync(src, dst, Fs.constants.COPYFILE_FICLONE);
+      else if (entry.isDirectory()) Fs.symlinkSync(src, dst);
+      else if (entry.isSymbolicLink()) Fs.symlinkSync(Path.resolve(target, Fs.readlinkSync(src)), dst);
     }
-    hasher.update("\0");
   }
-  return { hash: hasher.digest("hex"), fileCount: files.length };
 };
 
 /** Every path a git diff touches, including deleted, renamed and mode-only files. */
@@ -364,7 +383,7 @@ export const LocalSnapshotStoreLive = Layer.effect(
               });
             }
             yield* Effect.try({
-              try: () => cloneDirFast(absSrc, revDir),
+              try: () => cloneDirFast(absSrc, revDir, true),
               catch: (e) =>
                 new SnapshotStoreError({
                   operation: "cloneDirFast",
@@ -480,6 +499,9 @@ export const LocalSnapshotStoreLive = Layer.effect(
           const deletedFiles: Array<string> = [];
 
           if (opts.patch) {
+            for (const p of pathsInPatch(opts.patch)) {
+              ownPath(revDir, yield* safeRelativePath(p));
+            }
             const patchRes = runCmdSync(
               ["git", "apply", "--whitespace=nowarn", "-"],
               revDir,
@@ -504,9 +526,10 @@ export const LocalSnapshotStoreLive = Layer.effect(
                 });
               }
               const abs = Path.join(revDir, safe);
+              ownPath(revDir, safe);
               Fs.mkdirSync(Path.dirname(abs), { recursive: true });
               // Break hardlink before overwriting so immutable parent revision stays untouched!
-              if (Fs.existsSync(abs)) Fs.unlinkSync(abs);
+              Fs.rmSync(abs, { force: true });
               Fs.writeFileSync(abs, content, "utf-8");
               changedSet.add(safe);
             }
@@ -516,6 +539,7 @@ export const LocalSnapshotStoreLive = Layer.effect(
             for (const rawPath of opts.deletePaths) {
               const safe = yield* safeRelativePath(rawPath);
               const abs = Path.join(revDir, safe);
+              ownPath(revDir, safe);
               if (Fs.existsSync(abs)) {
                 Fs.rmSync(abs, { force: true });
                 deletedFiles.push(safe);

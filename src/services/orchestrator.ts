@@ -26,6 +26,7 @@ import type {
 } from "../schema.ts";
 import { ResultCache } from "./cache.ts";
 import { RunnerDetector } from "./detector.ts";
+import { linkedFingerprint } from "./fingerprint.ts";
 import { DependencyGraph } from "./graph.ts";
 import { SnapshotStore } from "./snapshot-store.ts";
 
@@ -210,10 +211,14 @@ export const TestOrchestratorLive = Layer.effect(
               )
             : 1;
 
+          // nextest splits the tests itself, so every shard gets the same files.
+          const splitsItself = runner === "cargo-nextest";
           const buckets =
-            runner === "cargo-nextest"
+            splitsItself
               ? Array.from({ length: desiredShards }, () => selectedTests)
               : partitionIntoShards(selectedTests, desiredShards);
+
+          const linked = linkedFingerprint(rev.rootDir);
 
           const shardResults = yield* Effect.forEach(
             buckets,
@@ -221,10 +226,12 @@ export const TestOrchestratorLive = Layer.effect(
               Effect.gen(function* () {
                 const cacheKey = cache.computeKey({
                   snapshotHash: rev.snapshotHash,
+                  linked,
                   runner,
                   files: shardFiles,
                   ...(req.filter !== undefined ? { filter: req.filter } : {}),
                   isolation,
+                  ...(splitsItself ? { partition: `${shardIndex + 1}/${buckets.length}` } : {}),
                 });
 
                 if (!req.noCache) {
@@ -282,7 +289,8 @@ export const TestOrchestratorLive = Layer.effect(
                   stderr: exec.stderr,
                 };
 
-                if (!req.noCache && !exec.timedOut) {
+                // Only passes are remembered, so a flaky failure can clear on the next run.
+                if (result.ok && !req.noCache && !exec.timedOut) {
                   yield* cache.put(cacheKey, result);
                 }
 
