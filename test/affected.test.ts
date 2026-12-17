@@ -1,11 +1,13 @@
 import { afterAll, describe, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
 import * as Fs from "node:fs";
 import * as Os from "node:os";
 import * as Path from "node:path";
 import * as Effect from "effect/Effect";
 import type { RunnerKind } from "../src/schema.ts";
 import { DependencyGraph, DependencyGraphLive } from "../src/services/graph.ts";
-import { pathsInPatch } from "../src/services/snapshot-store.ts";
+import { pathsInPatch, SnapshotStore, type SnapshotStoreService } from "../src/services/snapshot-store.ts";
+import { makeCoreServicesLayer } from "../src/server.ts";
 
 // Random projects and edit sequences are covered by oracles/affected.oracle.ts.
 const root = Fs.mkdtempSync(Path.join(Os.tmpdir(), "testfaf-affected-"));
@@ -116,4 +118,37 @@ test("a patch reports deleted, renamed and mode-only files", () => {
     "diff --git a/run.sh b/run.sh", "old mode 100644", "new mode 100755", "",
   ].join("\n");
   expect([...pathsInPatch(patch)].sort()).toEqual(["gone.ts", "new.ts", "old.ts", "run.sh"]);
+});
+
+test("the last green run only counts for the runner that proved it", async () => {
+  const dataDir = Fs.mkdtempSync(Path.join(root, "db-"));
+  const withStore = <A>(f: (store: SnapshotStoreService) => Effect.Effect<A, unknown>) =>
+    Effect.runPromise(
+      Effect.gen(function* () {
+        return yield* f(yield* SnapshotStore);
+      }).pipe(Effect.provide(makeCoreServicesLayer({ dataDir }))),
+    );
+  const files = { "package.json": `{"devDependencies":{"vitest":"3"}}`, "a.test.ts": direct, "src/a.ts": "export const a = () => 1;" };
+  const { workspaceId, first, next } = await withStore((store) =>
+    Effect.gen(function* () {
+      const { workspaceId, revision: first } = yield* store.createWorkspace({ files });
+      const { revision: next } = yield* store.modifyWorkspace({ workspaceId, files: { "src/a.ts": "export const a = () => 2;" } });
+      return { workspaceId, first, next };
+    }),
+  );
+  expect(first.detected.kind).toBe("vitest");
+  // A database from before green runs were kept per runner, where only the detected runner could prove a revision green.
+  const legacy = new Database(Path.join(dataDir, "testfaf.db"));
+  legacy.exec("CREATE TABLE IF NOT EXISTS green_revisions (revision_id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL)");
+  legacy.query("INSERT INTO green_revisions VALUES (?1, ?2)").run(first.revisionId, workspaceId);
+  legacy.close();
+
+  const result = await withStore((store) =>
+    Effect.gen(function* () {
+      const before = { vitest: yield* store.changesSinceGreen(next, "vitest"), bun: yield* store.changesSinceGreen(next, "bun") };
+      yield* store.markGreen(next, "bun");
+      return { before, vitest: yield* store.changesSinceGreen(next, "vitest"), bun: yield* store.changesSinceGreen(next, "bun") };
+    }),
+  );
+  expect(result).toEqual({ before: { vitest: ["src/a.ts"], bun: null }, vitest: ["src/a.ts"], bun: [] });
 });
