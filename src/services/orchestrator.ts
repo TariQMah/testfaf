@@ -258,6 +258,8 @@ export const TestOrchestratorLive = Layer.effect(
                   ...(req.filter !== undefined ? { filter: req.filter } : {}),
                   shardIndex,
                   shardCount: buckets.length,
+                  allFiles: mode !== "files",
+                  jobs: Math.min(req.shards ?? cfg.maxConcurrency, cfg.maxConcurrency),
                 });
 
                 const exec = yield* sandbox.execute({
