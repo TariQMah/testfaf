@@ -176,7 +176,12 @@ export const TestOrchestratorLive = Layer.effect(
           // Only an unfiltered run of every test proves a revision green, for this runner.
           const provesGreen = mode !== "files" && req.filter === undefined;
 
-          if (selectedTests.length === 0) {
+          // A C++ project is built before its tests run, and code that does not build is never
+          // green, so it is not passed over when none of its files look like tests.
+          const buildsAll =
+            (runner === "ctest" || runner === "gtest") && mode !== "files" && allTests.length === 0;
+
+          if (selectedTests.length === 0 && !buildsAll) {
             // Nothing needed to run, so what was proven before still holds.
             if (mode === "affected" && provesGreen && allTests.length > 0) yield* store.markGreen(rev, runner);
             return {
@@ -216,7 +221,10 @@ export const TestOrchestratorLive = Layer.effect(
           const buckets =
             splitsItself
               ? Array.from({ length: desiredShards }, () => selectedTests)
-              : partitionIntoShards(selectedTests, desiredShards);
+              : buildsAll
+                ? [[]]
+                : partitionIntoShards(selectedTests, desiredShards);
+          const allFiles = mode !== "files";
 
           // `null` when a linked folder could not be fully read: run, and remember nothing.
           const linked = yield* Effect.tryPromise(() => linkedFingerprint(rev.rootDir)).pipe(
@@ -235,6 +243,7 @@ export const TestOrchestratorLive = Layer.effect(
                   files: shardFiles,
                   ...(req.filter !== undefined ? { filter: req.filter } : {}),
                   isolation,
+                  allFiles,
                   ...(splitsItself ? { partition: `${shardIndex + 1}/${buckets.length}` } : {}),
                 });
 
@@ -258,7 +267,7 @@ export const TestOrchestratorLive = Layer.effect(
                   ...(req.filter !== undefined ? { filter: req.filter } : {}),
                   shardIndex,
                   shardCount: buckets.length,
-                  allFiles: mode !== "files",
+                  allFiles,
                   jobs: Math.min(req.shards ?? cfg.maxConcurrency, cfg.maxConcurrency),
                 });
 

@@ -46,8 +46,15 @@ exec ctest --output-on-failure --no-tests=error -j ${jobs}${filter ? ` -R ${shel
 const GTEST = (filter: string | undefined) => `F=${shellQuote(`--gtest_filter=${filter ?? "*"}`)}
 found=0; status=0
 while IFS= read -r program; do
-  "$program" --help 2>/dev/null </dev/null | grep -q -- --gtest_filter || continue
-  [ -n "$("$program" "$F" --gtest_list_tests 2>/dev/null </dev/null)" ] || continue
+  # Only programs built with GoogleTest are started. One that dies before it can list its
+  # tests (a crash at start-up, a missing library) fails the run instead of being passed over.
+  grep -qa gtest "$program" || continue
+  if ! tests="$("$program" "$F" --gtest_list_tests 2>&1 </dev/null)"; then
+    echo "[testfaf] $program stopped before it could list its tests:" >&2
+    printf '%s\n' "$tests" | tail -c 4000 >&2
+    found=1; status=1; continue
+  fi
+  [ -n "$tests" ] || continue
   found=1
   "$program" "$F" </dev/null || status=1
 done <<PROGRAMS

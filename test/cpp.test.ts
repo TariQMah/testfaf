@@ -77,6 +77,56 @@ describe("C++", () => {
     expect(await run()).toEqual([false, 0, 2]);
   }, 30_000);
 
+  test("a GoogleTest program that dies before it lists its tests fails the run", async () => {
+    const post = start();
+    const { workspaceId } = await post("/v0/upload_test", {
+      runner: "gtest",
+      files: {
+        "CMakeLists.txt": cmake("add_executable(a_test a_test.cpp v.cpp)\nadd_executable(b_test b_test.cpp v.cpp)"),
+        "a_test.cpp": fakeGtest("a_test"),
+        "b_test.cpp": `#include <cstdlib>\nstatic int boom = (std::abort(), 0);\n${fakeGtest("b_test")}`,
+        "v.cpp": "int value() { return 1; }",
+      },
+    });
+    const r = await post("/v0/run_test", { workspaceId });
+    expect(r.ok).toBe(false);
+    expect(r.shards[0].stderr).toContain("b_test stopped before it could list its tests");
+  }, 30_000);
+
+  test("a pass of some ctest tests is not reused for a run of all of them", async () => {
+    const post = start();
+    const { workspaceId } = await post("/v0/upload_test", {
+      runner: "ctest",
+      files: {
+        "CMakeLists.txt": cmake(
+          "add_executable(a_test a_test.cpp)\nadd_test(NAME a_test COMMAND a_test)\nadd_executable(check check.cpp)\nadd_test(NAME check COMMAND check)",
+        ),
+        "a_test.cpp": "int main() { return 0; }",
+        // Registered with ctest, but not named like a test file.
+        "check.cpp": "int main() { return 1; }",
+      },
+    });
+    expect((await post("/v0/run_test", { workspaceId, mode: "files", files: ["a_test.cpp"] })).ok).toBe(true);
+    const all = await post("/v0/run_test", { workspaceId });
+    expect([all.ok, all.passed, all.failed]).toEqual([false, 1, 1]);
+  }, 30_000);
+
+  test("a CMake project without files named like tests is still built and tested", async () => {
+    const post = start();
+    const run = async (files: Record<string, string>) => {
+      const { workspaceId } = await post("/v0/upload_test", { files, runner: "ctest" });
+      return post("/v0/run_test", { workspaceId });
+    };
+    const broken = await run({ "CMakeLists.txt": cmake("add_executable(app main.cpp)"), "main.cpp": "int main() {" });
+    expect(broken.ok).toBe(false);
+    expect(broken.shards[0].stderr).toContain("does not build");
+    const fine = await run({
+      "CMakeLists.txt": cmake("add_executable(app main.cpp)\nadd_test(NAME app COMMAND app)"),
+      "main.cpp": "int main() { return 0; }",
+    });
+    expect([fine.ok, fine.passed]).toEqual([true, 1]);
+  }, 30_000);
+
   test("a project that cannot be built says why", async () => {
     const post = start();
     const said = async (files: Record<string, string>, runner: string) => {

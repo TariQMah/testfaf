@@ -14,6 +14,8 @@ export interface ResultCacheService {
     readonly files: ReadonlyArray<string>;
     readonly filter?: string;
     readonly isolation: IsolationMode;
+    /** False when `files` is only a part the caller picked; some runners then run less. */
+    readonly allFiles: boolean;
     /** Which part this shard runs, when every shard is given the same files. */
     readonly partition?: string;
   }) => string;
@@ -33,7 +35,7 @@ export const SqliteResultCacheLive = Layer.effect(
     const db = yield* TestfafDb;
 
     return {
-      computeKey: ({ snapshotHash, linked, runner, files, filter, isolation, partition }) => {
+      computeKey: ({ snapshotHash, linked, runner, files, filter, isolation, allFiles, partition }) => {
         const hasher = Crypto.createHash("sha256");
         hasher.update(
           JSON.stringify({
@@ -44,6 +46,7 @@ export const SqliteResultCacheLive = Layer.effect(
             files: [...files].sort(),
             filter: filter ?? "",
             isolation,
+            allFiles,
             partition: partition ?? "",
           }),
         );
