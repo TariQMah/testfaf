@@ -1,6 +1,6 @@
 # testfaf
 
-Fast, sharded, snapshot-cached test execution API & MCP server for coding agents — built with **Effect v4 + TypeScript (Bun)** and real **Firecracker KVM microVM snapshots**.
+Open-source, self-hosted sharded & snapshot-cached test execution API and MCP server — run test suites fast on **your own hardware** with **Effect v4 + TypeScript (Bun)**, **Firecracker KVM microVM snapshots**, Linux namespaces, or your own Cloudflare account.
 
 ## 3-Verb Agent API & MCP
 
@@ -35,6 +35,13 @@ bun run serve
 ### Optional Auth & Workspace Lifecycle
 - Set `TESTFAF_API_TOKEN=<secret>` to require `Authorization: Bearer <secret>` on `/v0/*` and `/mcp` (`/health` stays public).
 - Manage workspaces via `GET /v0/workspaces`, `GET /v0/workspaces/:id`, and `DELETE /v0/workspaces/:id` (cleans SQLite + snapshot disk dirs).
+
+## Open-Source (`testfaf`) vs. Hosted (`testfaf.dev`)
+
+`testfaf` and `testfaf.dev` are two separate projects with a strict boundary:
+
+- **`testfaf` (this repository)** is the standalone open-source tool for running test suites fast on your own hardware (laptop, bare-metal Linux server, self-hosted CI, or your own Cloudflare account). It contains no multi-tenant SaaS, billing, or hosted control-plane code.
+- **`testfaf.dev`** is a separate managed hosted service maintained outside this repository.
 
 ## License
 
