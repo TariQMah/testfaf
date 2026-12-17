@@ -162,22 +162,42 @@ export const cloneDirFast = (
         : Path.relative(Path.dirname(dst), Path.join(dstRoot, inside)) || ".";
     Fs.symlinkSync(target, dst);
   };
-  const isProjectLink = (link: string): boolean => {
+  /** A link into the project, other than into the heavy folder `heavy` it sits in. */
+  const isProjectLink = (link: string, heavy: string): boolean => {
     const inside = targetInside(srcRoot, link);
-    return inside !== null && !inside.split(Path.sep).some((part) => SYMLINK_HEAVY_DIRS.has(part));
+    if (inside === null) return false;
+    const rel = Path.relative(Path.relative(srcRoot, heavy), inside);
+    return rel === ".." || rel.startsWith(`..${Path.sep}`);
   };
-  /** Folders in `node_modules` that hold more packages or commands, not one package. */
-  const isGroup = (entry: Fs.Dirent) =>
-    entry.isDirectory() && (entry.name.startsWith("@") || entry.name === ".bin");
-  const hasProjectLinks = (dir: string): boolean =>
-    Fs.readdirSync(dir, { withFileTypes: true }).some((entry) => {
-      const path = Path.join(dir, entry.name);
-      return entry.isSymbolicLink() ? isProjectLink(path) : isGroup(entry) && hasProjectLinks(path);
-    });
+  /**
+   * Folders that hold packages or commands (`node_modules`, a scope such as `@me`, `.bin`),
+   * not one package. Inside anything else, pnpm's `.pnpm` store included, only its own
+   * `node_modules` can link back into the project, so nothing else there is searched.
+   */
+  const isGroup = (dir: string) => {
+    const name = Path.basename(dir);
+    return name === "node_modules" || name === ".bin" || name.startsWith("@") || SYMLINK_HEAVY_DIRS.has(name);
+  };
+  const searched = new Map<string, boolean>();
+  const hasProjectLinks = (dir: string, heavy: string): boolean => {
+    if (!isGroup(dir)) {
+      const nested = Path.join(dir, "node_modules");
+      return Fs.existsSync(nested) && hasProjectLinks(nested, heavy);
+    }
+    let has = searched.get(dir);
+    if (has === undefined) {
+      has = Fs.readdirSync(dir, { withFileTypes: true }).some((entry) => {
+        const path = Path.join(dir, entry.name);
+        return entry.isSymbolicLink() ? isProjectLink(path, heavy) : entry.isDirectory() && hasProjectLinks(path, heavy);
+      });
+      searched.set(dir, has);
+    }
+    return has;
+  };
 
-  /** Links a heavy folder as a whole, or entry by entry when some lead back into the project. */
-  const linkHeavy = (srcDir: string, dstDir: string) => {
-    if (!hasProjectLinks(srcDir)) {
+  /** Links a heavy folder as a whole, or entry by entry where some lead back into the project. */
+  const linkHeavy = (srcDir: string, dstDir: string, heavy = srcDir) => {
+    if (!hasProjectLinks(srcDir, heavy)) {
       Fs.symlinkSync(Path.resolve(srcDir), dstDir);
       return;
     }
@@ -186,7 +206,7 @@ export const cloneDirFast = (
       const src = Path.join(srcDir, entry.name);
       const dst = Path.join(dstDir, entry.name);
       if (entry.isSymbolicLink()) cloneLink(src, dst);
-      else if (isGroup(entry)) linkHeavy(src, dst);
+      else if (entry.isDirectory() && (isGroup(srcDir) || entry.name === "node_modules")) linkHeavy(src, dst, heavy);
       else if (entry.isDirectory()) Fs.symlinkSync(Path.resolve(src), dst);
       else if (entry.isFile()) Fs.copyFileSync(src, dst, Fs.constants.COPYFILE_FICLONE);
     }
@@ -223,18 +243,22 @@ export const cloneDirFast = (
  * Makes sure a change to `rel` stays inside `rootDir`. Heavy folders such as `build` are links
  * to an earlier revision or to the user's own folder, so writing through one would change
  * files that are not ours. Each such folder on the way becomes a real one: its files are
- * copied and its subfolders linked. Links within the project are simply followed.
+ * copied and its subfolders linked. Links within the project are simply followed, and the
+ * path returned is where the change really lands, such as `packages/lib/x.js` for
+ * `node_modules/@me/lib/x.js`.
  */
-const ownPath = (rootDir: string, rel: string): void => {
+const ownPath = (rootDir: string, rel: string): string => {
   const root = Fs.realpathSync(rootDir);
+  const parts = rel.split("/");
   let dir = root;
-  for (const part of rel.split("/").slice(0, -1)) {
-    dir = Path.join(dir, part);
+  const landed = () => Path.relative(root, Path.join(dir, ...parts)).split(Path.sep).join("/");
+  while (parts.length > 1) {
+    dir = Path.join(dir, parts.shift()!);
     const stat = Fs.lstatSync(dir, { throwIfNoEntry: false });
-    if (!stat) return;
+    if (!stat) return landed();
     if (!stat.isSymbolicLink()) continue;
     const target = Fs.realpathSync(dir);
-    if (!Fs.statSync(target).isDirectory()) return;
+    if (!Fs.statSync(target).isDirectory()) return rel;
     if (target === root || target.startsWith(root + Path.sep)) {
       dir = target;
       continue;
@@ -249,13 +273,14 @@ const ownPath = (rootDir: string, rel: string): void => {
       else if (entry.isSymbolicLink()) Fs.symlinkSync(Path.resolve(target, Fs.readlinkSync(src)), dst);
     }
   }
+  return landed();
 };
 
 /** `ownPath` as an effect: a path through a broken link is the caller's mistake. */
 const own = (
   rootDir: string,
   rel: string,
-): Effect.Effect<void, InvalidPathError | SnapshotStoreError> =>
+): Effect.Effect<string, InvalidPathError | SnapshotStoreError> =>
   Effect.try({
     try: () => ownPath(rootDir, rel),
     catch: (e) =>
@@ -562,8 +587,9 @@ export const LocalSnapshotStoreLive = Layer.effect(
             const deletedFiles: Array<string> = [];
 
             if (opts.patch) {
+              const landed = new Map<string, string>();
               for (const p of pathsInPatch(opts.patch)) {
-                yield* own(revDir, yield* safeRelativePath(p));
+                landed.set(p, yield* own(revDir, yield* safeRelativePath(p)));
               }
               const patchRes = runCmdSync(
                 ["git", "apply", "--whitespace=nowarn", "-"],
@@ -577,7 +603,7 @@ export const LocalSnapshotStoreLive = Layer.effect(
                   stderr: patchRes.stderr.trim(),
                 });
               }
-              for (const p of pathsInPatch(opts.patch)) changedSet.add(p);
+              for (const p of pathsInPatch(opts.patch)) changedSet.add(landed.get(p) ?? p);
             }
 
             if (opts.files) {
@@ -589,12 +615,12 @@ export const LocalSnapshotStoreLive = Layer.effect(
                   });
                 }
                 const abs = Path.join(revDir, safe);
-                yield* own(revDir, safe);
+                const landed = yield* own(revDir, safe);
                 Fs.mkdirSync(Path.dirname(abs), { recursive: true });
                 // Break hardlink before overwriting so immutable parent revision stays untouched!
                 Fs.rmSync(abs, { force: true });
                 Fs.writeFileSync(abs, content, "utf-8");
-                changedSet.add(safe);
+                changedSet.add(landed);
               }
             }
 
@@ -602,11 +628,11 @@ export const LocalSnapshotStoreLive = Layer.effect(
               for (const rawPath of opts.deletePaths) {
                 const safe = yield* safeRelativePath(rawPath);
                 const abs = Path.join(revDir, safe);
-                yield* own(revDir, safe);
+                const landed = yield* own(revDir, safe);
                 if (Fs.existsSync(abs)) {
                   Fs.rmSync(abs, { force: true });
-                  deletedFiles.push(safe);
-                  changedSet.add(safe);
+                  deletedFiles.push(landed);
+                  changedSet.add(landed);
                 }
               }
             }

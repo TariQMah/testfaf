@@ -133,11 +133,22 @@ const editablePaths = (rootDir: string): Array<string> => {
     if (!Fs.existsSync(venv)) continue;
     const real = Fs.realpathSync(venv);
     const original = Path.dirname(real);
+    const add = (path: string) => {
+      const rel = Path.relative(original, path);
+      if (!rel.startsWith("..") && Fs.existsSync(Path.join(rootDir, rel))) found.add(rel || ".");
+    };
     for (const pth of new Bun.Glob("lib/python*/site-packages/*.pth").scanSync({ cwd: real, dot: true })) {
       for (const line of Fs.readFileSync(Path.join(real, pth), "utf-8").split(/\r?\n/)) {
-        if (!Path.isAbsolute(line)) continue;
-        const rel = Path.relative(original, line.trim());
-        if (!rel.startsWith("..") && Fs.existsSync(Path.join(rootDir, rel))) found.add(rel || ".");
+        if (Path.isAbsolute(line)) add(line.trim());
+        // setuptools 64+ loads editables through a finder whose MAPPING names each package's folder.
+        const finder = /^import (__editable___\w+_finder)\b/.exec(line)?.[1];
+        const file = finder && Path.join(real, Path.dirname(pth), `${finder}.py`);
+        if (!file || !Fs.existsSync(file)) continue;
+        const mapping = /^MAPPING\b[^=]*=\s*\{([^}]*)\}/m.exec(Fs.readFileSync(file, "utf-8"))?.[1] ?? "";
+        for (const [, , name, , folder] of mapping.matchAll(/(['"])(.*?)\1\s*:\s*(['"])(.*?)\3/g)) {
+          // Only a folder named after its package can be found from its parent on PYTHONPATH.
+          if (name && folder && Path.basename(folder) === name.split(".").pop()) add(Path.dirname(folder));
+        }
       }
     }
   }
