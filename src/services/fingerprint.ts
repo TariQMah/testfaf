@@ -1,10 +1,13 @@
 import * as Crypto from "node:crypto";
 import * as Fs from "node:fs";
+import * as FsP from "node:fs/promises";
 import * as Path from "node:path";
 
 /**
- * Caches that tools rewrite on every run. They never decide a test's result, and counting
- * them would make every run look new.
+ * Caches that tools rewrite on every run, directly inside a linked folder such as
+ * `node_modules/.vite` or `build/Testing` (ctest's logs). They never decide a test's result,
+ * and counting them would make every run look new. Deeper down a folder of the same name is
+ * a package's own files, so it counts.
  */
 const TOOL_CACHES = new Set([
   ".git",
@@ -12,10 +15,12 @@ const TOOL_CACHES = new Set([
   ".vite",
   ".vite-temp",
   ".vitest",
-  "__pycache__",
   ".pytest_cache",
-  "Testing", // ctest's logs, inside build/
+  "Testing",
 ]);
+
+/** Python's compiled copies of the files next to them, which are counted themselves. */
+const COMPILED = "__pycache__";
 
 type Hasher = Crypto.Hash;
 
@@ -65,53 +70,72 @@ export const computeSnapshotHash = (
 /**
  * State of everything a revision only links to, such as `node_modules`. It can change after
  * the upload, so this is read before every run. Sizes and times, not contents: installed
- * packages can be hundreds of thousands of files. Empty when the revision links to nothing.
+ * packages can be hundreds of thousands of files. Empty when the revision links to nothing;
+ * `null` when something could not be read, as then a change could go unseen and no cached
+ * result may answer for this run.
  */
-export const linkedFingerprint = (rootDir: string): string => {
+export const linkedFingerprint = async (rootDir: string): Promise<string | null> => {
   const hasher = Crypto.createHash("sha256");
   const seen = new Set<string>();
   let links = 0;
   const note = (path: string, stat: Fs.Stats) =>
     add(hasher, `${path}|${stat.size}|${stat.mtimeMs}|${stat.ino}|${stat.mode}`);
+  const list = async (dir: string) =>
+    (await FsP.readdir(dir, { withFileTypes: true })).sort((a, b) => (a.name < b.name ? -1 : 1));
 
-  const follow = (link: string) => {
+  /** `top` when the link is in the revision itself, so its target is a linked folder. */
+  const follow = async (link: string, top: boolean) => {
     links++;
     let real: string;
     let stat: Fs.Stats;
     try {
-      real = Fs.realpathSync(link);
-      stat = Fs.statSync(real);
-    } catch {
+      real = await FsP.realpath(link);
+      stat = await FsP.stat(real);
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException).code;
+      if (code !== "ENOENT" && code !== "ENOTDIR" && code !== "ELOOP") throw e;
       add(hasher, `broken|${link}`);
       return;
     }
-    if (stat.isDirectory()) walk(real);
+    if (stat.isDirectory()) await walk(real, top);
     else if (!seen.has(real)) {
       seen.add(real);
       note(real, stat);
     }
   };
-  const walk = (dir: string) => {
+  const walk = async (dir: string, top: boolean) => {
     if (seen.has(dir)) return;
     seen.add(dir);
     add(hasher, dir);
-    // Rust rebuilds this folder from the sources itself; only a prebuilt archive is an input.
-    const onlyArchive = Path.basename(dir) === "target";
-    for (const entry of sorted(dir)) {
-      if (TOOL_CACHES.has(entry.name) || (onlyArchive && entry.name !== "nextest.tar.zst")) continue;
+    // Rust rebuilds a linked `target` from the sources itself; only a prebuilt archive is an input.
+    const onlyArchive = top && Path.basename(dir) === "target";
+    const entries = (await list(dir)).filter(
+      (entry) =>
+        entry.name !== COMPILED &&
+        !(top && TOOL_CACHES.has(entry.name)) &&
+        !(onlyArchive && entry.name !== "nextest.tar.zst"),
+    );
+    const stats = await Promise.all(
+      entries.map((entry) => (entry.isFile() ? FsP.lstat(Path.join(dir, entry.name)) : null)),
+    );
+    for (const [i, entry] of entries.entries()) {
       const abs = Path.join(dir, entry.name);
-      if (entry.isDirectory()) walk(abs);
-      else if (entry.isSymbolicLink()) follow(abs);
-      else if (entry.isFile()) note(abs, Fs.lstatSync(abs));
+      if (entry.isDirectory()) await walk(abs, false);
+      else if (entry.isSymbolicLink()) await follow(abs, false);
+      else if (entry.isFile()) note(abs, stats[i]!);
     }
   };
-  const findLinks = (dir: string) => {
-    for (const entry of sorted(dir)) {
+  const findLinks = async (dir: string) => {
+    for (const entry of await list(dir)) {
       const abs = Path.join(dir, entry.name);
-      if (entry.isSymbolicLink()) follow(abs);
-      else if (entry.isDirectory()) findLinks(abs);
+      if (entry.isSymbolicLink()) await follow(abs, true);
+      else if (entry.isDirectory()) await findLinks(abs);
     }
   };
-  findLinks(rootDir);
+  try {
+    await findLinks(rootDir);
+  } catch {
+    return null;
+  }
   return links === 0 ? "" : hasher.digest("hex");
 };

@@ -218,7 +218,11 @@ export const TestOrchestratorLive = Layer.effect(
               ? Array.from({ length: desiredShards }, () => selectedTests)
               : partitionIntoShards(selectedTests, desiredShards);
 
-          const linked = linkedFingerprint(rev.rootDir);
+          // `null` when a linked folder could not be fully read: run, and remember nothing.
+          const linked = yield* Effect.tryPromise(() => linkedFingerprint(rev.rootDir)).pipe(
+            Effect.orElseSucceed(() => null),
+          );
+          const useCache = !req.noCache && linked !== null;
 
           const shardResults = yield* Effect.forEach(
             buckets,
@@ -226,7 +230,7 @@ export const TestOrchestratorLive = Layer.effect(
               Effect.gen(function* () {
                 const cacheKey = cache.computeKey({
                   snapshotHash: rev.snapshotHash,
-                  linked,
+                  linked: linked ?? "",
                   runner,
                   files: shardFiles,
                   ...(req.filter !== undefined ? { filter: req.filter } : {}),
@@ -234,7 +238,7 @@ export const TestOrchestratorLive = Layer.effect(
                   ...(splitsItself ? { partition: `${shardIndex + 1}/${buckets.length}` } : {}),
                 });
 
-                if (!req.noCache) {
+                if (useCache) {
                   const hit = yield* cache.get(cacheKey);
                   if (hit) {
                     return {
@@ -290,7 +294,7 @@ export const TestOrchestratorLive = Layer.effect(
                 };
 
                 // Only passes are remembered, so a flaky failure can clear on the next run.
-                if (result.ok && !req.noCache && !exec.timedOut) {
+                if (result.ok && useCache && !exec.timedOut) {
                   yield* cache.put(cacheKey, result);
                 }
 

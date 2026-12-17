@@ -91,4 +91,30 @@ describe("cached results", () => {
     write(root, { "node_modules/dep/index.js": "changed" });
     expect((await post("/v0/run_test", { workspaceId })).executedShards).toBe(1);
   });
+
+  test("a package folder named like a tool cache still counts", async () => {
+    const root = tempDir();
+    write(root, { "a.test.ts": reads("x.txt", "1"), "x.txt": "1", "node_modules/pkg/target/index.js": "" });
+    const post = start();
+    const { workspaceId } = await post("/v0/upload_test", { sourceDir: root });
+    await post("/v0/run_test", { workspaceId });
+    expect((await post("/v0/run_test", { workspaceId })).executedShards).toBe(0);
+    write(root, { "node_modules/pkg/target/index.js": "changed" });
+    expect((await post("/v0/run_test", { workspaceId })).executedShards).toBe(1);
+  });
+
+  test("an unreadable linked folder runs the tests and remembers nothing", async () => {
+    if (process.getuid?.() === 0) return; // root reads everything
+    const root = tempDir();
+    write(root, { "a.test.ts": reads("x.txt", "1"), "x.txt": "1", "node_modules/locked/index.js": "" });
+    const post = start();
+    const { workspaceId } = await post("/v0/upload_test", { sourceDir: root });
+    const locked = Path.join(root, "node_modules/locked");
+    Fs.chmodSync(locked, 0o000);
+    cleanups.push(() => Fs.chmodSync(locked, 0o755));
+    for (let i = 0; i < 2; i++) {
+      const run = await post("/v0/run_test", { workspaceId });
+      expect([run.ok, run.executedShards]).toEqual([true, 1]);
+    }
+  });
 });
