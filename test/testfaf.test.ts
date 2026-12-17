@@ -244,6 +244,18 @@ describe("RunnerDetector auto-detection", () => {
         });
         expect(d.parseOutput("pytest", "1 xfailed in 0.01s", "", 0).passed).toBe(1);
 
+        // Runs in which nothing ran, though the tool exits 0.
+        const none = { passed: 0, failed: 0, skipped: 0 };
+        expect(d.parseOutput("dotnet-test", "No test matches the given testcase filter `Name~typo` in /p/bin/T.dll", "", 0)).toEqual(none);
+        expect(d.parseOutput("dotnet-test", "No test is available in /p/bin/T.dll. Make sure that test discoverer & executors are registered", "", 0)).toEqual(none);
+        expect(d.parseOutput("phpunit", "PHPUnit 10.5.0\n\nNo tests executed!", "", 0)).toEqual(none);
+        expect(d.parseOutput("playwright", "Running 2 tests using 1 worker\n\n  2 skipped", "", 0)).toEqual({ ...none, skipped: 2 });
+        expect(d.parseOutput("playwright", "  1 flaky\n  3 passed (2.1s)", "", 0)).toEqual({ passed: 4, failed: 0, skipped: 0 });
+        expect(d.parseOutput("playwright", "  1 failed\n  2 passed (2.1s)", "", 1)).toEqual({ passed: 2, failed: 1, skipped: 0 });
+        expect(d.parseOutput("zig-test", "3 skipped", "", 0)).toEqual({ ...none, skipped: 3 });
+        // With no counts at all, exit code 0 still stands for a pass.
+        expect(d.parseOutput("zig-test", "", "", 0)).toEqual({ passed: 1, failed: 0, skipped: 0 });
+
         expect(d.parseOutput("phpunit", "OK (18 tests, 42 assertions)", "", 0)).toEqual({
           passed: 18,
           failed: 0,

@@ -186,7 +186,9 @@ export const TestOrchestratorLive = Layer.effect(
 
           if (selectedTests.length === 0 && !buildsAll) {
             // Nothing needed to run, so what was proven before still holds.
-            if (provenBefore && provesGreen) yield* store.markGreen(rev, runner);
+            // A filtered run, or one with another runner, would not have proven it, so it proves nothing now.
+            const stillGreen = provenBefore && provesGreen;
+            if (stillGreen) yield* store.markGreen(rev, runner);
             return {
               runId,
               workspaceId: rev.workspaceId,
@@ -194,14 +196,16 @@ export const TestOrchestratorLive = Layer.effect(
               runner,
               isolation,
               mode,
-              ok: provenBefore,
-              ...(provenBefore
+              ok: stillGreen,
+              ...(stillGreen
                 ? {}
                 : {
                     message:
                       mode === "files"
                         ? "No tests ran: the list of files is empty."
-                        : `No tests ran: found no test files for ${runner}.`,
+                        : provenBefore
+                          ? "No tests ran: nothing changed since the last green run, which only an unfiltered run of the workspace's own runner can rely on."
+                          : `No tests ran: found no test files for ${runner}.`,
                   }),
               passed: 0,
               failed: 0,
@@ -332,11 +336,9 @@ export const TestOrchestratorLive = Layer.effect(
             (a, s) => a + s.durationMs,
             0,
           );
-          // Skipped tests did not run. After an earlier green run, a part may hold only those.
-          const noneRan =
-            shardResults.every((s) => s.ok) &&
-            passed + failed === 0 &&
-            !(provenBefore && selectedTests.length < allTests.length);
+          // Skipped tests did not run. Tests were selected, so something changed since the last
+          // green run: a run in which none of them ran proves nothing about the change.
+          const noneRan = shardResults.every((s) => s.ok) && passed + failed === 0;
           const ok = shardResults.every((s) => s.ok) && !noneRan;
           if (ok && provesGreen) yield* store.markGreen(rev, runner);
 

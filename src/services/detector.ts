@@ -901,7 +901,22 @@ const parseOutputImpl: RunnerDetectorService["parseOutput"] = (
     }
   }
 
+  if (runner === "playwright") {
+    // Summary lines such as "  3 passed (1.2s)", "  1 flaky", "  2 skipped". A flaky test passed on a retry.
+    const count = (word: string) => Number(combined.match(new RegExp(`^\\s*(\\d+) ${word}\\b`, "m"))?.[1] ?? 0);
+    const passed = count("passed") + count("flaky");
+    const failed = count("failed");
+    const skipped = count("skipped") + count("did not run");
+    if (passed || failed || skipped) {
+      return { passed, failed: failed || (exitCode === 0 ? 0 : 1), skipped };
+    }
+  }
+
   if (runner === "dotnet-test") {
+    // A filter that matches nothing, or an assembly without tests, ends with exit code 0.
+    if (/No test matches the given testcase filter|No test is available in/i.test(combined)) {
+      return { passed: 0, failed: exitCode === 0 ? 0 : 1, skipped: 0 };
+    }
     const passed = Number(combined.match(/Passed:\s*(\d+)/i)?.[1] ?? 0);
     const failed = Number(combined.match(/Failed:\s*(\d+)/i)?.[1] ?? 0);
     const skipped = Number(combined.match(/Skipped:\s*(\d+)/i)?.[1] ?? 0);
@@ -921,6 +936,7 @@ const parseOutputImpl: RunnerDetectorService["parseOutput"] = (
   }
 
   if (runner === "phpunit") {
+    if (/No tests executed!/.test(combined)) return { passed: 0, failed: exitCode === 0 ? 0 : 1, skipped: 0 };
     const ok = combined.match(/OK\s*\((\d+)\s+tests?/i);
     if (ok) return { passed: Number(ok[1]), failed: 0, skipped: 0 };
     const fail = combined.match(/Tests:\s*(\d+).*?Failures:\s*(\d+)/i);
@@ -931,13 +947,14 @@ const parseOutputImpl: RunnerDetectorService["parseOutput"] = (
     }
   }
 
-  const passed = Number(
-    combined.match(/(\d+)\s+(?:passed|ok)\b/i)?.[1] ?? (exitCode === 0 ? 1 : 0),
-  );
-  const failed = Number(
-    combined.match(/(\d+)\s+failed\b/i)?.[1] ?? (exitCode === 0 ? 0 : 1),
-  );
+  const passedMatch = combined.match(/(\d+)\s+(?:passed|ok)\b/i)?.[1];
+  const failedMatch = combined.match(/(\d+)\s+failed\b/i)?.[1];
   const skipped = Number(combined.match(/(\d+)\s+skipped\b/i)?.[1] ?? 0);
+  // With no counts at all, exit code 0 stands for one passed test (gradle without test
+  // logging, zig build test). Once any count is printed, a missing "passed" means none passed.
+  const counted = passedMatch !== undefined || failedMatch !== undefined || skipped > 0;
+  const passed = Number(passedMatch ?? (exitCode === 0 && !counted ? 1 : 0));
+  const failed = Number(failedMatch ?? (exitCode === 0 ? 0 : 1));
   return { passed, failed, skipped };
 };
 
