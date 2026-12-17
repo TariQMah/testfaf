@@ -206,6 +206,22 @@ const ownPath = (rootDir: string, rel: string): void => {
   }
 };
 
+/** `ownPath` as an effect: a path through a broken link is the caller's mistake. */
+const own = (
+  rootDir: string,
+  rel: string,
+): Effect.Effect<void, InvalidPathError | SnapshotStoreError> =>
+  Effect.try({
+    try: () => ownPath(rootDir, rel),
+    catch: (e) =>
+      (e as NodeJS.ErrnoException).code === "ENOENT"
+        ? new InvalidPathError({ path: rel, reason: "Path goes through a broken link" })
+        : new SnapshotStoreError({
+            operation: "ownPath",
+            message: e instanceof Error ? e.message : String(e),
+          }),
+  });
+
 /** Every path a git diff touches, including deleted, renamed and mode-only files. */
 export const pathsInPatch = (patch: string): ReadonlyArray<string> => {
   const paths = new Set<string>();
@@ -495,97 +511,104 @@ export const LocalSnapshotStoreLive = Layer.effect(
               }),
           });
 
-          const changedSet = new Set<string>();
-          const deletedFiles: Array<string> = [];
+          // Nothing of a revision that failed half-way is left behind.
+          return yield* Effect.gen(function* () {
+            const changedSet = new Set<string>();
+            const deletedFiles: Array<string> = [];
 
-          if (opts.patch) {
-            for (const p of pathsInPatch(opts.patch)) {
-              ownPath(revDir, yield* safeRelativePath(p));
-            }
-            const patchRes = runCmdSync(
-              ["git", "apply", "--whitespace=nowarn", "-"],
-              revDir,
-              opts.patch,
-            );
-            if (patchRes.exitCode !== 0) {
-              Fs.rmSync(revDir, { recursive: true, force: true });
-              return yield* new PatchApplyError({
-                message: "Failed to apply unified diff patch",
-                stderr: patchRes.stderr.trim(),
-              });
-            }
-            for (const p of pathsInPatch(opts.patch)) changedSet.add(p);
-          }
-
-          if (opts.files) {
-            for (const [rawPath, content] of Object.entries(opts.files)) {
-              const safe = yield* safeRelativePath(rawPath);
-              if (Buffer.byteLength(content, "utf-8") > cfg.maxInlineFileBytes) {
-                return yield* new InvalidInputError({
-                  message: `File ${safe} exceeds maxInlineFileBytes (${cfg.maxInlineFileBytes})`,
+            if (opts.patch) {
+              for (const p of pathsInPatch(opts.patch)) {
+                yield* own(revDir, yield* safeRelativePath(p));
+              }
+              const patchRes = runCmdSync(
+                ["git", "apply", "--whitespace=nowarn", "-"],
+                revDir,
+                opts.patch,
+              );
+              if (patchRes.exitCode !== 0) {
+                Fs.rmSync(revDir, { recursive: true, force: true });
+                return yield* new PatchApplyError({
+                  message: "Failed to apply unified diff patch",
+                  stderr: patchRes.stderr.trim(),
                 });
               }
-              const abs = Path.join(revDir, safe);
-              ownPath(revDir, safe);
-              Fs.mkdirSync(Path.dirname(abs), { recursive: true });
-              // Break hardlink before overwriting so immutable parent revision stays untouched!
-              Fs.rmSync(abs, { force: true });
-              Fs.writeFileSync(abs, content, "utf-8");
-              changedSet.add(safe);
+              for (const p of pathsInPatch(opts.patch)) changedSet.add(p);
             }
-          }
 
-          if (opts.deletePaths) {
-            for (const rawPath of opts.deletePaths) {
-              const safe = yield* safeRelativePath(rawPath);
-              const abs = Path.join(revDir, safe);
-              ownPath(revDir, safe);
-              if (Fs.existsSync(abs)) {
+            if (opts.files) {
+              for (const [rawPath, content] of Object.entries(opts.files)) {
+                const safe = yield* safeRelativePath(rawPath);
+                if (Buffer.byteLength(content, "utf-8") > cfg.maxInlineFileBytes) {
+                  return yield* new InvalidInputError({
+                    message: `File ${safe} exceeds maxInlineFileBytes (${cfg.maxInlineFileBytes})`,
+                  });
+                }
+                const abs = Path.join(revDir, safe);
+                yield* own(revDir, safe);
+                Fs.mkdirSync(Path.dirname(abs), { recursive: true });
+                // Break hardlink before overwriting so immutable parent revision stays untouched!
                 Fs.rmSync(abs, { force: true });
-                deletedFiles.push(safe);
+                Fs.writeFileSync(abs, content, "utf-8");
                 changedSet.add(safe);
               }
             }
-          }
 
-          const changedFiles = Array.from(changedSet).sort();
-          const { hash: snapshotHash } = computeSnapshotHash(revDir);
-          const detected = yield* detector.detect(revDir, opts.runnerOverride);
-          const now = new Date().toISOString();
+            if (opts.deletePaths) {
+              for (const rawPath of opts.deletePaths) {
+                const safe = yield* safeRelativePath(rawPath);
+                const abs = Path.join(revDir, safe);
+                yield* own(revDir, safe);
+                if (Fs.existsSync(abs)) {
+                  Fs.rmSync(abs, { force: true });
+                  deletedFiles.push(safe);
+                  changedSet.add(safe);
+                }
+              }
+            }
 
-          db.query(
-            `INSERT INTO revisions (id, workspace_id, parent_revision_id, root_dir, snapshot_hash, changed_files_json, detected_json, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)`,
-          ).run(
-            revisionId,
-            opts.workspaceId,
-            base.revisionId,
-            revDir,
-            snapshotHash,
-            JSON.stringify(changedFiles),
-            JSON.stringify(detected),
-            now,
-          );
+            const changedFiles = Array.from(changedSet).sort();
+            const { hash: snapshotHash } = computeSnapshotHash(revDir);
+            const detected = yield* detector.detect(revDir, opts.runnerOverride);
+            const now = new Date().toISOString();
 
-          db.query(
-            `UPDATE workspaces SET latest_revision_id = ?1, updated_at = ?2 WHERE id = ?3`,
-          ).run(revisionId, now, opts.workspaceId);
-
-          return {
-            revision: {
-              workspaceId: opts.workspaceId,
+            db.query(
+              `INSERT INTO revisions (id, workspace_id, parent_revision_id, root_dir, snapshot_hash, changed_files_json, detected_json, created_at)
+               VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)`,
+            ).run(
               revisionId,
-              parentRevisionId: base.revisionId,
-              rootDir: revDir,
+              opts.workspaceId,
+              base.revisionId,
+              revDir,
               snapshotHash,
+              JSON.stringify(changedFiles),
+              JSON.stringify(detected),
+              now,
+            );
+
+            db.query(
+              `UPDATE workspaces SET latest_revision_id = ?1, updated_at = ?2 WHERE id = ?3`,
+            ).run(revisionId, now, opts.workspaceId);
+
+            return {
+              revision: {
+                workspaceId: opts.workspaceId,
+                revisionId,
+                parentRevisionId: base.revisionId,
+                rootDir: revDir,
+                snapshotHash,
+                changedFiles,
+                detected,
+                createdAt: now,
+              },
+              parentRevisionId: base.revisionId,
               changedFiles,
-              detected,
-              createdAt: now,
-            },
-            parentRevisionId: base.revisionId,
-            changedFiles,
-            deletedFiles,
-          };
+              deletedFiles,
+            };
+          }).pipe(
+            Effect.onError(() =>
+              Effect.sync(() => Fs.rmSync(revDir, { recursive: true, force: true })),
+            ),
+          );
         }),
 
       getRevision: (workspaceId, revisionId) =>

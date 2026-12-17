@@ -117,4 +117,28 @@ describe("cached results", () => {
       expect([run.ok, run.executedShards]).toEqual([true, 1]);
     }
   });
+
+  test("a change through a broken link is refused and leaves no revision behind", async () => {
+    const root = tempDir();
+    const dataDir = tempDir();
+    write(root, { "a.test.ts": reads("x.txt", "1"), "x.txt": "1", "build/y.txt": "y" });
+    const web = makeWebHandler({ dataDir, maxConcurrency: 2 });
+    cleanups.push(() => web.dispose());
+    const post = (path: string, body: unknown) =>
+      web.handler(
+        new Request(`http://localhost${path}`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(body),
+        }),
+      );
+    const { workspaceId } = (await (await post("/v0/upload_test", { sourceDir: root })).json()) as any;
+    // `build` in the revision links to the user's folder, which is now gone.
+    Fs.rmSync(Path.join(root, "build"), { recursive: true });
+    const revisions = () => Fs.readdirSync(Path.join(dataDir, "workspaces", workspaceId)).length;
+    const before = revisions();
+    const res = await post("/v0/modify_test", { workspaceId, files: { "build/y.txt": "z" } });
+    expect(res.status).toBe(400);
+    expect(revisions()).toBe(before);
+  });
 });
