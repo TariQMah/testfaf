@@ -73,6 +73,18 @@ export interface SnapshotStoreService {
     revisionId?: string,
   ) => Effect.Effect<RevisionRecord, WorkspaceNotFound | RevisionNotFound>;
 
+  /**
+   * Every file changed since the closest ancestor (or this revision itself) where
+   * all tests passed under `runner`, or null when no ancestor ever passed under it.
+   */
+  readonly changesSinceGreen: (
+    revision: RevisionRecord,
+    runner: RunnerKind,
+  ) => Effect.Effect<ReadonlyArray<string> | null>;
+
+  /** Records that every test of this revision is known to pass under `runner`. */
+  readonly markGreen: (revision: RevisionRecord, runner: RunnerKind) => Effect.Effect<void>;
+
   readonly getWorkspaceSummary: (
     workspaceId: string,
   ) => Effect.Effect<WorkspaceSummary, WorkspaceNotFound>;
@@ -175,6 +187,19 @@ export const computeSnapshotHash = (
   return { hash: hasher.digest("hex"), fileCount: files.length };
 };
 
+/** Every path a git diff touches, including deleted, renamed and mode-only files. */
+export const pathsInPatch = (patch: string): ReadonlyArray<string> => {
+  const paths = new Set<string>();
+  const add = (p: string | undefined) => {
+    const path = p?.trim();
+    if (path && path !== "/dev/null") paths.add(path);
+  };
+  for (const m of patch.matchAll(/^(?:\+\+\+|---)\s+(?:[ab]\/)?([^\t\r\n]+)/gm)) add(m[1]);
+  for (const m of patch.matchAll(/^(?:rename|copy) (?:from|to) (.+)$/gm)) add(m[1]);
+  // Same name on both sides: covers mode-only and binary changes, which have no ---/+++ lines.
+  for (const m of patch.matchAll(/^diff --git a\/(.+) b\/\1$/gm)) add(m[1]);
+  return [...paths];
+};
 const runCmdSync = (
   cmd: ReadonlyArray<string>,
   cwd?: string,
@@ -253,12 +278,34 @@ export const openTestfafDb = (cfg: TestfafConfigData): Database => {
     CREATE INDEX IF NOT EXISTS idx_revisions_workspace
       ON revisions(workspace_id, created_at);
 
+    CREATE TABLE IF NOT EXISTS green_runs (
+      revision_id TEXT NOT NULL,
+      workspace_id TEXT NOT NULL,
+      runner TEXT NOT NULL,
+      PRIMARY KEY (revision_id, runner)
+    );
+
     CREATE TABLE IF NOT EXISTS shard_cache (
       cache_key TEXT PRIMARY KEY,
       result_json TEXT NOT NULL,
       created_at TEXT NOT NULL
     );
   `);
+  // green_revisions had no runner; only the detected runner could write to it.
+  const legacy = db
+    .query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'green_revisions'")
+    .get();
+  if (legacy) {
+    db.transaction(() => {
+      db.exec(`
+        INSERT OR IGNORE INTO green_runs (revision_id, workspace_id, runner)
+          SELECT g.revision_id, g.workspace_id, json_extract(r.detected_json, '$.kind')
+          FROM green_revisions g JOIN revisions r ON r.id = g.revision_id
+          WHERE json_extract(r.detected_json, '$.kind') IS NOT NULL;
+        DROP TABLE green_revisions;
+      `);
+    })();
+  }
   return db;
 };
 
@@ -445,10 +492,7 @@ export const LocalSnapshotStoreLive = Layer.effect(
                 stderr: patchRes.stderr.trim(),
               });
             }
-            for (const m of opts.patch.matchAll(/^\+\+\+\s+(?:b\/)?([^\t\r\n]+)/gm)) {
-              const p = m[1]?.trim();
-              if (p && p !== "/dev/null") changedSet.add(p);
-            }
+            for (const p of pathsInPatch(opts.patch)) changedSet.add(p);
           }
 
           if (opts.files) {
@@ -541,6 +585,30 @@ export const LocalSnapshotStoreLive = Layer.effect(
           return rowToRevision(row);
         }),
 
+      changesSinceGreen: (revision, runner) =>
+        Effect.sync(() => {
+          const changed = new Set<string>();
+          const isGreen = db.query("SELECT 1 FROM green_runs WHERE revision_id = ?1 AND runner = ?2");
+          const load = db.query("SELECT * FROM revisions WHERE id = ?1 AND workspace_id = ?2");
+          let current = revision;
+          while (!isGreen.get(current.revisionId, runner)) {
+            for (const file of current.changedFiles) changed.add(file);
+            const parent = current.parentRevisionId
+              ? (load.get(current.parentRevisionId, current.workspaceId) as RevisionRow | null)
+              : null;
+            if (!parent) return null;
+            current = rowToRevision(parent);
+          }
+          return [...changed].sort();
+        }),
+
+      markGreen: (revision, runner) =>
+        Effect.sync(() => {
+          db.query(
+            "INSERT OR IGNORE INTO green_runs (revision_id, workspace_id, runner) VALUES (?1, ?2, ?3)",
+          ).run(revision.revisionId, revision.workspaceId, runner);
+        }),
+
       getWorkspaceSummary: (workspaceId) =>
         Effect.gen(function* () {
           const ws = db
@@ -607,6 +675,7 @@ export const LocalSnapshotStoreLive = Layer.effect(
           if (!ws) {
             return yield* new WorkspaceNotFound({ workspaceId });
           }
+          db.query("DELETE FROM green_runs WHERE workspace_id = ?1").run(workspaceId);
           db.query("DELETE FROM revisions WHERE workspace_id = ?1").run(workspaceId);
           db.query("DELETE FROM workspaces WHERE id = ?1").run(workspaceId);
           Fs.rmSync(Path.join(workspacesRoot, workspaceId), {
