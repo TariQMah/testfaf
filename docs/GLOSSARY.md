@@ -134,6 +134,8 @@ Names below are the agreed canonical ones (decided 2026-12-18). Where a doc once
 | **config map** (option B) | Hand-written rules mapping source globs to specs. An unmapped file means run all. |
 | **route extraction** (option C) | Match URLs in specs to server route handlers, then use the handler's import closure. |
 | **escaped regression** / **`suites[].escape`** | A failure that `affected` skipped and a later `all` run on the **same revision** caught. **Shipped in #20.** |
+| **`externalRef`** | Proposed optional `run_test` field: a version of whatever outside the workspace a boundary suite tests (such as the app's commit SHA). It goes into the cache key; without it, boundary suites skip the cache. |
+| **un-mark green** | Proposed: a failed unfiltered `all` run removes the revision's `green_runs` mark, so `affected` stops building on a revision that is really red. |
 
 ### fail-before-pass-after.md
 

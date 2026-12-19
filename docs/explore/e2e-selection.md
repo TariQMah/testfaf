@@ -94,7 +94,7 @@ Each option adds to the one before it rather than replacing it: D still needs B'
 
 `selection.coverage` shipped as `full` / `graph` / `unchanged` / `files`. `mapped` arrives with option B. `uncoveredChangedFiles` was dropped: since #13 a changed file that reaches no test forces a full run, so the list would always be empty.
 
-## Still open
+## Settled later (2026-12-18)
 
-- Should an escape un-mark the revision as green, so the next `affected` run re-selects the escaped files?
-- The shard cache keys on workspace contents only, so after an app outside the workspace changes, a cached pass can hide an E2E failure. Should boundary suites skip the cache, or key it on something external?
+7. **A failed full run un-marks green.** Any unfiltered `mode: "all"` run that fails on revision R deletes R's `green_runs` row for that runner. Escapes are one case of this. The next `affected` run then reaches back to an older green revision, so it re-selects the escaped tests instead of skipping them again. Not started.
+8. **Boundary suites and the cache:** `run_test` takes an optional `externalRef` (for example, the commit SHA of the app the E2E suite drives), which goes into the boundary suite's cache key. Without it, boundary suites (Playwright, live-server pytest) skip the cache, so a pass is never reused after an app outside the workspace changes. Not started.
