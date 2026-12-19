@@ -129,7 +129,7 @@ Next: per-test-case identity through structured reporters (vitest/jest/bun JSON,
 |---|---|---|
 | D1 | Unit of quarantine | **File-level for v1**, per-test-case later through structured reporters. Accepts over-quarantining sibling cases for now. |
 | D2 | Rerun policy | **Rerun only when in doubt**: the test has flake history, or it passed on the parent revision. Other reds report immediately, so real failures stay fast. |
-| D3 | History key | **Add a stable `repo_id`** (git remote, or an explicit `repo` field on `upload_test`). History and quarantine outlive GC'd workspaces. |
+| D3 | History key | **Add a stable `repoId`**: the explicit `repo` field on `upload_test`, else the normalized git remote, else the upload `name`. History and quarantine outlive GC'd workspaces. |
 | D4 | Quarantine authority | **Optional `TESTFAF_ADMIN_TOKEN`** next to `TESTFAF_API_TOKEN`. It is a generic role, not accounts, so it stays within the `AGENTS.md` boundary. testfaf-web maps its own users and keys onto it. |
 | D5 | Can a known flake block? | **Yes, when the revision's changed files touch the test file or its import closure** (`graph.ts`). |
 | D6 | Where history lives (settled by default) | **The server's SQLite**, next to `shard_cache`. The Cloudflare Worker only executes shards (`deploy/cloudflare/worker.ts:181`) and holds no state. |

@@ -171,7 +171,7 @@ testfaf has no UI today. Only JSON over HTTP and MCP exists, so any panel needs 
 
 These answer the open questions from the first draft. Where a decision changes an earlier section, the decision wins.
 
-1. **Baseline.** The uploaded snapshot stays the default. `upload_test` gets an optional `baseRef`; when given, the base comes from the git merge-base, so tests weakened before the upload show up.
+1. **Baseline.** *(Revised 2026-12-18: one rule with fail-before. The default is the last green revision on the chain, else the upload root; see fail-before-pass-after.md §2.1.)* `upload_test` gets an optional `baseRef`; when given, the base comes from the git merge-base, so tests weakened before the upload show up.
 2. **Advisory or gate.** Findings are advisory by default. An opt-in `strict: true` makes `ok` false for one case only: a test-only edit that turned a failing run green, with no justification.
 3. **Tool surface.** Findings go on the existing responses and on **`send_code_diff`**, the tool added in #12 (on its way to `main` in #13). Every `send_code_diff` result with test-file changes includes them. Reviewers use `GET /v0/workspaces/:id/test-changes`. No separate findings tool.
 4. **What the agent sees.** The agent sees everything, **including a risk score**. This replaces the "no score" advice in section 4. To make up for the risk that the agent learns to game it:

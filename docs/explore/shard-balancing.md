@@ -102,7 +102,7 @@ These are agent-facing fields on every `run_test` response. Storing them across 
 
 ## Decisions (2026-12-18)
 
-1. **History key:** workspace `name` + runner. Two repos uploaded under the same name will share timings; accepted for now.
+1. **History key:** `repoId` + runner, where `repoId` is the explicit `repo` field on `upload_test`, else the normalized `gitUrl`, else the upload `name` (see `repoId` in docs/GLOSSARY.md). *(Revised 2026-12-18; this replaces workspace `name` + runner.)*
 2. **Cache vs balance:** keep partitions frozen and repack only when tail waste passes a threshold (starting point: 20% of wall time). This keeps most warm-cache hits.
 3. **Per-file result caching:** later, not in the first slice. Revisit once the emitted data shows what cache churn costs. Until then, work-stealing (option D) stays parked.
 4. **`suggestedShards`:** advisory first. It becomes the default when `shards` is omitted only after its predictions match measured wall times.

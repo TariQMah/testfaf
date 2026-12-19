@@ -20,8 +20,8 @@ Citations name a symbol and its file, not a line number, so they survive edits.
 | **latest** (`latestRevisionId`) | main | The newest revision of a workspace. Every new revision becomes latest. |
 | **`snapshotHash`** | main / #13 | Hash of everything a test can see in a revision: every file, whether it is executable, and where in-project links point (`computeSnapshotHash`, `fingerprint.ts`). |
 | **`linkedFingerprint`** / `linked` | #13 | Hash of what a revision only *links* to, such as `node_modules`, using sizes and times, not contents. Read before every run because installed packages can change after upload. `null` means something was unreadable, and then no cached result may answer (`fingerprint.ts`). Tool caches such as `.vite`, `.pytest_cache` and `Testing` are ignored. |
-| **`detected`** | main | What the detector found on upload: the runner, the test files (`detected.testFiles`) and, in polyglot repos, `suites[]`. Only the **primary** runner runs. |
-| **runner** (`RunnerKind`) | main | `bun`, `vitest`, `playwright`, `jest`, `node-test`, `pytest`, `cargo-nextest`, `cargo-test`, `go-test`, `gradle`, `maven`, `ctest`, `gtest`, `zig-test`, `dotnet-test`, `rspec`, `phpunit`. Since #5, a runner you choose is kept by later edits. |
+| **`detected`** | main | What the detector found on upload: the runner, the test files (`detected.testFiles`) and, in polyglot repos, `suites[]`. Since #15, `all` and `affected` run **every** detected suite, not just the primary. |
+| **runner** (`RunnerKind`) | main | `bun`, `vitest`, `playwright`, `jest`, `node-test`, `pytest`, `cargo-nextest`, `cargo-test`, `go-test`, `gradle`, `maven`, `ctest`, `gtest`, `zig-test`, `dotnet-test`, `rspec`, `phpunit`, `lean`, `rattle`. Since #5, a runner you choose is kept by later edits. |
 
 ## 2. Tools and entry points
 
@@ -106,33 +106,34 @@ Names below are the agreed canonical ones (decided 2026-12-18). Where a doc once
 
 | Term | Doc(s) | Meaning |
 |---|---|---|
-| **`runs`** | all | Append-only table, one row per `run_test`: workspace, revision, `snapshotHash`, mode, selection reason/ratio, isolation, `ok`, counts, timestamps. The prerequisite for almost every proposal. |
+| **`runs`** | all | **Shipped in #20.** Append-only table, one row per suite per `run_test`: run, runner, workspace, revision, `snapshot_hash`, mode, isolation, filtered, `ok`, `coverage`, `reason`, selected tests and counts. No account column. The prerequisite for almost every proposal. |
 | **`shard_runs`** | all | One row per shard per run: files, cached, `savedMs`, `timedOut`, `durationMs` and phase timestamps. *(Was `run_shards` in agent-loop-telemetry and `shard_outcomes` in flake-quarantine.)* |
-| **`repoId`** | shard-balancing, flake-quarantine | Stable identity across uploads: the **normalized `gitUrl`, else the upload `name`**. It keys duration and flake history so they outlive workspace GC. |
-| **actor** | fail-before, flake-quarantine | Who made a request, **derived from the bearer token**. Each token has a name and a role (`agent` or `admin`); "a human" means an admin token. |
-| **session** | agent-loop-telemetry | One workspace for now. |
+| **`repoId`** | shard-balancing, flake-quarantine | Stable identity across uploads: the **explicit `repo` field on `upload_test`, else the normalized `gitUrl`, else the upload `name`**. It keys duration and flake history so they outlive workspace GC. |
+| **actor** | fail-before, flake-quarantine | Who made a request, **derived from the bearer token**. Each token has a name and a role: `agent` (`TESTFAF_API_TOKEN`) or `admin` (`TESTFAF_ADMIN_TOKEN`). "A human" means an admin token. The engine has no accounts; testfaf-web maps its tokens to accounts on its side. |
+| **session** | telemetry (testfaf-web) | One workspace by default, or an optional `sessionId` on `run_test` / `modify_test`. |
 
-### agent-loop-telemetry.md
+### Agent-loop telemetry (moved to testfaf-web in #19; the engine only emits `runs`)
 
 | Term | Meaning |
 |---|---|
 | **identical-revision rerun** | `run_test` called again on a revision that has already run. Wasted work. |
 | **iterations to green** | Runs from the first red to the first green within a session. |
 | **`loop` block** | Proposed `run_test` response field summarising the session so far. |
-| **`/dashboard`**, **`/v0/telemetry/*`** | Proposed HTML page and JSON routes on the existing server. |
+| **`/v0/telemetry/*`** | Proposed JSON history routes on the existing server. Dashboards built on them live in testfaf-web, not in this repo (there is no `/dashboard` page). |
 
 ### e2e-selection.md
 
 | Term | Meaning |
 |---|---|
 | **HTTP-boundary gap** | E2E and live-server tests reach the app over the network, not imports, so the import graph can't link them. Since #13 it is much smaller: Playwright, pytest and Go run in full under `affected`. What remains: a JS unit-runner test that hits HTTP, where the graph sees no import path. |
-| **`selection` block** | Proposed `RunTestResponse` field: `{coverage, reason, uncoveredChangedFiles}`. |
-| **`selection.coverage`** | Per suite: `full`, `graph`, `mapped` or `boundary-blind`. *(Was called "verdict".)* |
+| **`selection` block** | **Shipped in #14:** `{coverage, reason}` on every run. `uncoveredChangedFiles` was dropped: since #13 a changed file that reaches no test forces a full run, so the list would always be empty. |
+| **`suites[]`** | **Shipped in #15.** Nested `RunTestResponse` field, one entry per detected suite, each with its own selection and result. A suite whose files an earlier suite owns is left out. |
+| **`selection.coverage`** | **Shipped in #14:** `full`, `graph`, `unchanged` (nothing changed since the last green run) or `files`. `mapped` would arrive with the config map. *(Was called "verdict".)* |
 | **boundary suite** | A suite marked as crossing a process or network boundary (Playwright, or one the user flags). |
-| **`boundary-blind`** | A boundary suite with 0 graph hits while non-test source changed. Its green can't be trusted. |
+| **`boundary-blind`** | A boundary suite with 0 graph hits while non-test source changed. **It can't occur since #13**, because Playwright, pytest and Go are not graph runners and always run in full. So no opt-out flag exists. |
 | **config map** (option B) | Hand-written rules mapping source globs to specs. An unmapped file means run all. |
 | **route extraction** (option C) | Match URLs in specs to server route handlers, then use the handler's import closure. |
-| **escaped regression** | A failure that `affected` skipped and a later `all` run caught. |
+| **escaped regression** / **`suites[].escape`** | A failure that `affected` skipped and a later `all` run on the **same revision** caught. **Shipped in #20.** |
 
 ### fail-before-pass-after.md
 
