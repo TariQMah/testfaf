@@ -34,6 +34,9 @@ Citations name a symbol and its file, not a line number, so they survive edits.
 | **`modify_test`** | main | Applies `files`, `deletePaths` or a unified `patch` to a revision, which creates a new revision. Returns `changedFiles`, `deletedFiles` and `parentRevisionId`. |
 | **`run_test`** | main | Runs tests on a revision in shards. Returns a `RunTestResponse` with `ok`, counts, shards, `wallTimeMs` and `summedShardMs`. |
 | **`send_code_diff`** | #13 | `modify_test` + `run_test` in one call. Takes a unified `diff`, an optional `baseRevisionId` and `mode` (`affected` by default, or `all`). Returns the new `revisionId`, `applyMs`, `ok` (= `run.ok`) and the full `run`. MCP tool and `POST /v0/send_code_diff`. |
+| **`mutate_diff`** | #44 | Diff-scoped mutation testing for JS/TS. Mutates the lines changed from `againstRevisionId` (default: the parent) to `revisionId`, runs every suite whole against each mutant in worker-slot forks of the revision, and returns `score`, counts, and `hunks[]` with `survivors[]`. `ok` is false only for a failing baseline or a score below the optional `minScore`. MCP tool and `POST /v0/mutate_diff`. |
+| **mutant** / **survivor** | #44 | A copy of the revision with one token-level change on a changed line. `killed` (some suite failed), `timeout` (counted as killed) or `survived` (every suite passed: the tests miss this change). Candidates that do not parse (`droppedInvalid`) or emit the same JS as the original or as another mutant (`droppedEquivalent`, e.g. a change in a type annotation) never run. |
+| **worker slot** | #44 | One `cloneDirFast` fork of the revision per concurrent mutant. A slot swaps the mutated file in, runs the suites, and links the original back, so N mutants cost `slots` forks, not N. |
 | **`testfaf ci`** | #13 (#9/#11) | CLI command (`runRemoteCi`, `src/ci.ts`). Collects the working tree (limits: 2 MiB per file, 15 MiB total, 20k files), uploads it to a remote testfaf, runs, prints the result and cleans up the workspace unless `keepWorkspace`. |
 | **GitHub Action** (`action.yml`) | #13 | Wraps `testfaf ci`. Writes a job summary (`formatGithubSummary`), error annotations (`formatGithubAnnotations`) and outputs (`emitGithubActionsOutputs`). The token is passed by env, and test output cannot issue Actions commands. |
 | **oracle** (`oracles/*.oracle.ts`) | #13 | An executable spec. It states numbered **LAWs** (e.g. cache LAW 1, "no stale result"), runs the real server against the real tests and checks the laws. Each oracle names its authority (you, with a date). Oracles exist for `affected`, `cache`, `cpp`, `edits`, `no-tests`, `weakening` (findings are advisory; the trajectory is reported exactly when it happened), and (#30) `fail-before`. |
@@ -150,8 +153,6 @@ Names below are the agreed canonical ones (decided 2026-12-18). Where a doc once
 
 ### fail-before-pass-after.md
 
-| Term | Meaning |
-|---|---|
 **Shipped in #30 for bun** (rows marked *proposed* are not yet).
 
 | Term | Meaning |
@@ -164,7 +165,7 @@ Names below are the agreed canonical ones (decided 2026-12-18). Where a doc once
 | **`expect`** | *Proposed.* Optional hint of the failure message the test should produce. The strongest signal. |
 | **`failBefore`** | Optional block on `run_test`, on each `suites[]` entry and, for the primary suite, at the top: `before`, `overlayRevisionId`, `testDelta`, `srcDelta`, `tests[]`, and `skipped` (`no_source_change`, `unsupported_runner`, `before_run_failed`) when nothing was judged. Computed automatically when a run selects a `testDelta` test file. Replaces the dropped `verify_tests` tool idea. |
 | **`fail_before_memo`** | Table of *before*-side results per (*before* `snapshotHash`, overlay `snapshotHash`, runner, `linked`, filter, files), so asking again does not rerun the old build. `noCache` skips reading it. It holds no history of verdicts. |
-| **diff-scoped mutation** | *Proposed.* Mutate only `srcDelta` lines and check the new tests catch it. A later step. |
+| **diff-scoped mutation** | Mutate only `srcDelta` lines and check the tests catch it. Shipped as `mutate_diff` (#44, JS/TS first); it diffs against the parent revision by default, not the last green one. |
 
 ### flake-quarantine.md
 
