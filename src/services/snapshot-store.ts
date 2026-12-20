@@ -193,6 +193,12 @@ export interface SnapshotStoreService {
     runner: RunnerKind,
   ) => Effect.Effect<{ readonly runId: string; readonly selected: ReadonlyArray<string> } | null>;
 
+  /** The revision and its ancestors back to the upload, newest first. */
+  readonly revisionChain: (revision: RevisionRecord) => Effect.Effect<Array<RevisionRecord>>;
+
+  /** Every logged run row of a revision, one per suite, newest first. */
+  readonly runsOf: (revisionId: string) => Effect.Effect<Array<RunRecord>>;
+
   readonly getWorkspaceSummary: (
     workspaceId: string,
   ) => Effect.Effect<WorkspaceSummary, WorkspaceNotFound>;
@@ -459,6 +465,50 @@ const rowToRevision = (row: RevisionRow): RevisionRecord => ({
   changedFiles: JSON.parse(row.changed_files_json) as Array<string>,
   detected: JSON.parse(row.detected_json) as DetectedRunner,
   createdAt: row.created_at,
+});
+
+interface RunRow {
+  run_id: string;
+  runner: string;
+  workspace_id: string;
+  revision_id: string;
+  snapshot_hash: string;
+  mode: string;
+  isolation: string;
+  filtered: number;
+  ok: number;
+  coverage: string;
+  reason: string;
+  selected_json: string;
+  total_tests: number;
+  passed: number;
+  failed: number;
+  skipped: number;
+  started_at: string;
+  finished_at: string;
+  escaped_json: string | null;
+}
+
+const rowToRun = (row: RunRow): RunRecord => ({
+  runId: row.run_id,
+  workspaceId: row.workspace_id,
+  revisionId: row.revision_id,
+  snapshotHash: row.snapshot_hash,
+  runner: row.runner as RunnerKind,
+  mode: row.mode as RunMode,
+  isolation: row.isolation as IsolationMode,
+  filtered: row.filtered === 1,
+  ok: row.ok === 1,
+  coverage: row.coverage as SelectionCoverage,
+  reason: row.reason,
+  selected: JSON.parse(row.selected_json) as Array<string>,
+  totalTests: row.total_tests,
+  passed: row.passed,
+  failed: row.failed,
+  skipped: row.skipped,
+  startedAt: row.started_at,
+  finishedAt: row.finished_at,
+  escaped: row.escaped_json ? (JSON.parse(row.escaped_json) as Array<string>) : [],
 });
 
 export const openTestfafDb = (cfg: TestfafConfigData): Database => {
@@ -779,7 +829,14 @@ export const LocalSnapshotStoreLive = Layer.effect(
                   stderr: patchRes.stderr.trim(),
                 });
               }
-              for (const p of pathsInPatch(opts.patch)) changedSet.add(landed.get(p) ?? p);
+              for (const p of pathsInPatch(opts.patch)) {
+                const path = landed.get(p) ?? p;
+                changedSet.add(path);
+                // A path the patch removed (a deletion, or a rename's old name) is a deleted file.
+                if (Fs.existsSync(Path.join(base.rootDir, path)) && !Fs.existsSync(Path.join(revDir, path))) {
+                  deletedFiles.push(path);
+                }
+              }
             }
 
             if (opts.files) {
@@ -1007,6 +1064,29 @@ export const LocalSnapshotStoreLive = Layer.effect(
             .get(revisionId, runner) as { run_id: string; selected_json: string } | null;
           return row ? { runId: row.run_id, selected: JSON.parse(row.selected_json) as Array<string> } : null;
         }),
+
+      revisionChain: (revision) =>
+        Effect.sync(() => {
+          const load = db.query("SELECT * FROM revisions WHERE id = ?1 AND workspace_id = ?2");
+          const chain = [revision];
+          let current = revision;
+          while (current.parentRevisionId) {
+            const parent = load.get(current.parentRevisionId, current.workspaceId) as RevisionRow | null;
+            if (!parent) break;
+            current = rowToRevision(parent);
+            chain.push(current);
+          }
+          return chain;
+        }),
+
+      runsOf: (revisionId) =>
+        Effect.sync(() =>
+          (
+            db
+              .query("SELECT * FROM runs WHERE revision_id = ?1 ORDER BY finished_at DESC, rowid DESC")
+              .all(revisionId) as Array<RunRow>
+          ).map(rowToRun),
+        ),
 
       getWorkspaceSummary: (workspaceId) =>
         Effect.gen(function* () {
