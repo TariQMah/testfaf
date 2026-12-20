@@ -274,6 +274,7 @@ describe("GitHub Actions outputs & CLI zero-dependency execution", () => {
         workspaceId: "ws_abc",
         revisionId: "rev_1",
         name: "app",
+        repoId: "app",
         snapshotHash: "hash",
         fileCount: 4,
         detected: {
@@ -321,6 +322,8 @@ describe("GitHub Actions outputs & CLI zero-dependency execution", () => {
             isolation: "cloudflare" as const,
             stdout: "::error title=x::y",
             stderr: "Expected 1 to be 2\n100% broken",
+            dispatchedAt: 1,
+            endAt: 251,
           },
         ],
         suites: [],
