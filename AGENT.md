@@ -22,7 +22,7 @@ Register the Streamable HTTP MCP server in your agent client:
 }
 ```
 
-If the server sets `TESTFAF_API_TOKEN`, add the token as a header: `"headers": { "Authorization": "Bearer <token>" }`, or `"X-API-Key": "<token>"` for clients that only take a key header.
+If the server sets `TESTFAF_API_TOKEN`, add the token as a header: `"headers": { "Authorization": "Bearer <token>" }`, or `"X-API-Key": "<token>"` for clients that only take a key header. See the [README quickstart](./README.md#2-connect-your-agent) for exact Claude Code, Cursor and Codex configs.
 
 ## 2. The Agent Loop
 
