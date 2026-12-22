@@ -14,7 +14,7 @@ Nothing has been released or tagged yet. Everything below will ship as **0.1.0**
 - Immutable revisions: every edit forks a new revision as a hardlink/reflink clone, and the base is never touched.
 - Sharded runs in `all`, `affected` (reverse import-graph selection) and explicit `files` modes, with a content-addressed SQLite shard cache.
 - Pluggable isolation backends: `process`, `namespace` (Linux PID/mount namespaces) and `firecracker` (KVM microVM RAM snapshots).
-- Language adapters for 32 runners: `bun`, `vitest`, `jest`, `node-test`, `rstest`, `playwright`, `pytest`, `cargo-nextest`, `cargo-test`, `go-test`, `gradle`, `maven`, `ctest`, `gtest`, `zig-test`, `dotnet-test`, `rspec`, `phpunit`, `cypress`, `minitest`, `deno`, `odin-test`, `gleam`, `roc-test`, `dart-test`, `flutter-test`, `moonbit`, `swift-test`, `exunit`, `mojo`, `maestro` and `pest`.
+- Language adapters for 33 runners: `bun`, `vitest`, `jest`, `node-test`, `playwright`, `pytest`, `cargo-nextest`, `cargo-test`, `go-test`, `gradle`, `maven`, `ctest`, `gtest`, `zig-test`, `dotnet-test`, `rspec`, `phpunit`, `cypress`, `minitest`, `deno`, `odin-test`, `gleam`, `roc-test`, `dart-test`, `flutter-test`, `moonbit`, `swift-test`, `exunit`, `mojo`, `maestro`, `pest`, `rstest` and `tunit`.
 - `minitest` runner for Ruby: `bin/rails test` in Rails apps (system tests left out, one shard because the tests share a database), and file-level sharding everywhere else.
 - Dart (`dart-test`) and Flutter (`flutter-test`) adapters for the package in the top folder. Packages are resolved once per revision. Dart shards by file; Flutter runs as one shard with `-j`.
 - `moonbit` runner (`moon test`): sharded by package, for single modules and `moon.work` workspaces.
@@ -48,6 +48,7 @@ Nothing has been released or tagged yet. Everything below will ship as **0.1.0**
 - `gleam` runner: detects `gleam.toml` and runs `gleam test` on the target it names, as one shard, in a build folder of its own. Counts are read from gleeunit, unitest and startest.
 - Registry metadata: `server.json` (MCP Registry), `glama.json`, `llms-install.md`, and a Claude Code plugin (`.claude-plugin/`) with a `testfaf` skill.
 - `maestro` runner: runs the web flows in `.maestro/` in headless Chromium, following the `flows` patterns, tags and `executionOrder` in `config.yaml`. Mobile flows need a device and are not run. The app the flows open has to be running already.
+- `tunit` runner for .NET projects that use TUnit, which `dotnet test --filter` cannot run: it failed on .NET 10, and ran every test in every shard before that. TUnit runs in one shard and spreads its tests over the cores itself.
 
 ### Changed
 

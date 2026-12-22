@@ -12,6 +12,7 @@ import { cypressCommand, cypressSpecs, parseCypressCounts } from "./cypress.ts";
 import { discoverMaestroFlows, maestroCommand, maestroMatchedNothing, parseMaestroCounts } from "./maestro.ts";
 import { denoCommand, denoTestFiles, detectDeno, isDenoTestFile, parseDenoCounts } from "./deno.ts";
 import { odinCommand, odinCounts, odinTestPackages } from "./odin.ts";
+import { besideTUnit, findTUnit, hasOtherDotnetTests, parseTUnit, tunitCommand } from "./tunit.ts";
 import {
   isMinitestFile,
   minitestCommand,
@@ -45,6 +46,7 @@ export const matchedNoTests = (runner: RunnerKind, output: string, exitCode: num
   (runner === "bun" && exitCode !== 0 && /^error: regex .* matched 0 tests/m.test(Bun.stripANSI(output))) ||
   (runner === "maestro" && exitCode !== 0 && maestroMatchedNothing(output)) ||
   (runner === "pytest" && exitCode === 5) ||
+  (runner === "tunit" && exitCode === 8) ||
   (runner === "pest" && exitCode !== 0 && pestFoundNoTests(Bun.stripANSI(output))) ||
   (runner === "minitest" && exitCode !== 0 && minitestMatchedNothing(Bun.stripANSI(output))) ||
   (runner === "gleam" && gleamFoundNoTests(Bun.stripANSI(output))) ||
@@ -423,6 +425,7 @@ const discoverTestsForRunner = (
     case "zig-test":
       return allFiles.filter(isZigTestFile);
     case "dotnet-test":
+    case "tunit": // Only when chosen by hand: `findTUnit` reads the files instead.
       return allFiles.filter(isDotnetTestFile);
     case "rspec":
       return allFiles.filter(isRspecTestFile);
@@ -466,6 +469,8 @@ const supportsShardingFor = (kind: RunnerKind, allFiles: ReadonlyArray<string>):
   // One build, and ctest runs the tests side by side itself.
   kind !== "ctest" &&
   kind !== "gtest" &&
+  // The same: one build, and TUnit runs its tests side by side.
+  kind !== "tunit" &&
   (kind !== "minitest" || minitestSupportsSharding(allFiles)) &&
   // The project's own test program runs everything.
   kind !== "gleam" &&
@@ -512,6 +517,8 @@ const previewCommand = (kind: RunnerKind): string => {
       return "zig build test";
     case "dotnet-test":
       return "dotnet test --filter <shard-classes>";
+    case "tunit":
+      return "dotnet build && dotnet exec <test-dll>";
     case "rspec":
       return "bundle exec rspec <shard-files>";
     case "minitest":
@@ -868,8 +875,16 @@ const detectAllSuitesSync = (rootDir: string, override?: RunnerKind): Array<Dete
 
   // 13. C# / .NET
   const hasDotnet = allFiles.some((f) => /\.(?:csproj|sln)$/.test(f));
+  const tunit = hasDotnet ? findTUnit(rootDir, allFiles) : null;
+  if (tunit) {
+    push(makeSuite("tunit", 0.95, "Found a .csproj that references TUnit", allFiles, [...tunit.testFiles]));
+  }
   if (hasDotnet) {
-    push(makeSuite("dotnet-test", 0.94, "Found .csproj / .sln", allFiles));
+    // `dotnet test` can't run TUnit projects, so it only gets the tests of the others.
+    const others = tunit ? allFiles.filter((f) => isDotnetTestFile(f) && !tunit.owns(f)) : undefined;
+    if (others === undefined || hasOtherDotnetTests(rootDir, others)) {
+      push(makeSuite("dotnet-test", 0.94, "Found .csproj / .sln", allFiles, others));
+    }
   }
 
   // 14. Ruby / RSpec
@@ -1215,8 +1230,21 @@ const buildShardCommandImpl: RunnerDetectorService["buildShardCommand"] = ({
           .join("|");
         cmd.push("--filter", expr);
       }
-      return { cmd, env };
+      const tunit = findTUnit(rootDir, walkFiles(rootDir));
+      return { cmd: tunit ? besideTUnit(tunit, files, cmd) : cmd, env };
     }
+    case "tunit":
+      return {
+        cmd: tunitCommand({
+          rootDir,
+          projects: findTUnit(rootDir, walkFiles(rootDir))?.projects ?? [],
+          files: allFiles ? undefined : files,
+          filter,
+          jobs,
+        }),
+        // The summary is read, so it has to be in English.
+        env: { ...env, DOTNET_CLI_UI_LANGUAGE: "en", DOTNET_NOLOGO: "1", MSBUILDDISABLENODEREUSE: "1" },
+      };
     case "rspec": {
       const cmd = ["bundle", "exec", "rspec", ...files];
       if (filter) cmd.push("-e", filter);
@@ -1381,6 +1409,7 @@ const parseOutputImpl: RunnerDetectorService["parseOutput"] = (
   }
 
   if (runner === "cypress") return parseCypressCounts(combined, exitCode);
+  if (runner === "tunit") return parseTUnit(combined, exitCode);
 
   if (runner === "dotnet-test") {
     // A filter that matches nothing, or an assembly without tests, ends with exit code 0.
