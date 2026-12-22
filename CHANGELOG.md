@@ -38,6 +38,7 @@ Nothing has been released or tagged yet. Everything below will ship as **0.1.0**
 - Roc: the `roc-test` runner runs the `expect`s in `.roc` files (Roc 0.1.0 or later) and counts a module that several files import once.
 
 - `run_test` reports `failedTests`, the ids of the tests that failed, on the run and on each suite. vitest and pytest now write per-test results to `shards[].tests` too, as bun already did, so they show up there as well.
+- `mojo` runner: `test_*.mojo` and `*_test.mojo` files, each run with `mojo run`, sharded by file. It uses the Mojo in the project's `.pixi` or `.venv` before one on `PATH`, and the import folders its pixi tasks pass with `-I`. A `.pixi` folder is now linked into revisions, as `.venv` is.
 - `cypress` runner: end-to-end and component tests from `cypress.config.*`, sharded by spec file, without Cypress Cloud.
 - `deno` runner: Deno's built-in `deno test`, sharded by test file, with the flags and permissions of the project's own `test` task or `test.permissions`.
 - `odin-test` runner for Odin (`odin test`). A package with an `@(test)` procedure is what gets sharded, and `filter` takes exact test names, as `ODIN_TEST_NAMES` does.

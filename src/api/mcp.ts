@@ -76,6 +76,7 @@ const MCP_TOOLS = [
             "flutter-test",
             "moonbit",
             "exunit",
+            "mojo",
           ],
         },
       },

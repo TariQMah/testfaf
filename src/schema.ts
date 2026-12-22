@@ -29,6 +29,7 @@ export const RunnerKind = Schema.Literals([
   "flutter-test",
   "moonbit",
   "exunit",
+  "mojo",
 ]);
 export type RunnerKind = typeof RunnerKind.Type;
 
