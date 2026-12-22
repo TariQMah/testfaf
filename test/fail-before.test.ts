@@ -2,7 +2,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import * as Fs from "node:fs";
 import * as Os from "node:os";
 import * as Path from "node:path";
-import { classifyTest, splitDelta } from "../src/services/fail-before.ts";
+import { classifyTest, loadErrorOf, splitDelta } from "../src/services/fail-before.ts";
 import { extractJunit, parseJunit } from "../src/services/test-report.ts";
 import { makeWebHandler } from "../src/server.ts";
 
@@ -163,6 +163,28 @@ describe("test verdicts", () => {
   });
 });
 
+describe("why a file did not load, from bun's stderr", () => {
+  const RULE = "-------------------------------";
+  const failed = (file: string, ...error: Array<string>) =>
+    ["", `${file}:`, "", "# Unhandled error between tests", RULE, ...error, RULE, ""].join("\n");
+
+  test("reads any error name and skips the source lines and logs", () => {
+    const stderr = failed("a.test.ts", " 9 | x();", "10 | throw new NotReady(`error: no`);", "           ^", "NotReady: boom", "more");
+    expect(loadErrorOf("a.test.ts", stderr)).toBe("NotReady: boom");
+    expect(loadErrorOf("b.test.ts", `\nb.test.ts:\nerror: only a log\n${stderr}`)).toBeUndefined();
+  });
+
+  test("does not take another file's error", () => {
+    const stderr = failed("a.test.ts", "error: Cannot find module './x'");
+    expect(loadErrorOf("b.test.ts", stderr)).toBeUndefined();
+    expect(loadErrorOf("a.test.ts", stderr)).toBe("Cannot find module './x'");
+  });
+
+  test("falls back to bun's own error when it stopped before any file", () => {
+    expect(loadErrorOf("a.test.ts", 'error: preload not found "./setup.ts"\n')).toBe('preload not found "./setup.ts"');
+  });
+});
+
 // The upload holds a bug: refunds of more than the order total are allowed.
 const BUGGY = `export const refund = (total: number, amount: number) => amount;\nexport const label = () => "Refund";\n`;
 const FIXED = `export const refund = (total: number, amount: number) => Math.min(total, amount);\nexport const label = () => "Refund";\nexport const limit = (total: number) => total;\n`;
@@ -254,6 +276,48 @@ describe("fail-before on run_test", () => {
     expect(Fs.readFileSync(counter, "utf-8").length).toBe(ran);
     expect(second.failBefore).toEqual(first.failBefore);
   });
+
+  for (const env of [
+    { FORCE_COLOR: "0", GITHUB_ACTIONS: "" },
+    { FORCE_COLOR: "1", GITHUB_ACTIONS: "" },
+    { FORCE_COLOR: "0", GITHUB_ACTIONS: "true" },
+    { FORCE_COLOR: "1", GITHUB_ACTIONS: "true" },
+  ]) {
+    test(`says why each test file did not load on before (${JSON.stringify(env)})`, async () => {
+      // Different content per case, so none is answered from another's cached result.
+      const { workspaceId } = await uploadGreen({ "env.json": JSON.stringify(env) });
+      const importing = (from: string, body: string) =>
+        `import { expect, test } from "bun:test";\nimport * as all from "${from}";\n${body};\ntest("t", () => expect(1).toBe(1));\n`;
+      await post("/v0/modify_test", {
+        workspaceId,
+        files: {
+          "src/refund.ts": FIXED,
+          "src/limit.ts": FIXED,
+          "test/export.test.ts": NEW_SYMBOL_TEST,
+          "test/module.test.ts": importing("../src/limit", "all.limit(5)"),
+          "test/call.test.ts": importing("../src/refund", "(all as any).limit(5)"),
+        },
+      });
+      const saved = Object.keys(env).map((k) => [k, process.env[k]] as const);
+      Object.assign(process.env, env);
+      try {
+        // One shard, so each file must get its own error and not its neighbour's.
+        const r = await post("/v0/run_test", { workspaceId, shards: 1 });
+        expect(r.ok).toBe(true);
+        const reasons = Object.fromEntries(r.failBefore.tests.map((t: any) => [t.id.split("::")[0], t.reason]));
+        expect(reasons).toEqual({
+          "test/export.test.ts": expect.stringMatching(/^Did not load on before: SyntaxError: Export named 'limit' not found/),
+          "test/module.test.ts": expect.stringMatching(/^Did not load on before: Cannot find module '..\/src\/limit'/),
+          "test/call.test.ts": expect.stringMatching(/^Did not load on before: TypeError: all\.limit is not a function/),
+        });
+      } finally {
+        for (const [k, v] of saved) {
+          if (v === undefined) delete process.env[k];
+          else process.env[k] = v;
+        }
+      }
+    });
+  }
 
   test("a change to tests only is not judged", async () => {
     const { workspaceId, root } = await uploadGreen();
